@@ -22,6 +22,7 @@ const TABLES: &[&str] = &[
     "txtTocRules",
     "dictRules",
     "readRecord",
+    "search_keywords",
     "rssStars",
     "ruleSubs",
     "keyboardAssists",
@@ -67,48 +68,63 @@ impl Store {
     pub(crate) fn snapshot(
         &self,
         settings: Value,
+        legacy: bool,
     ) -> Result<impl FnOnce() -> Result<String> + use<>> {
         let root = self.backup_root()?;
         let _snapshot = self.read_snapshot()?;
         let mut data = BTreeMap::new();
         let mut size = 0;
         for &table in TABLES {
+            if legacy && table == "chapters" {
+                continue;
+            }
             let mut stmt = self.db.prepare(&format!("SELECT * FROM [{table}]"))?;
             let bytes = Self::read_rows(&mut stmt, [], false)?;
+            let (table, bytes) = if legacy {
+                android::export(table, &bytes)?
+            } else {
+                (table, bytes)
+            };
             size += bytes.len() as u64;
             if size > LIMIT {
                 return Err("备份元数据过大".into());
             }
             data.insert(table, bytes);
         }
-        let books: Rows = serde_json::from_slice(&data["books"])?;
-        let url = index(&books[0], "bookUrl")?;
-        let origin = index(&books[0], "origin")?;
         let mut files = Vec::new();
-        for (id, row) in books.iter().skip(1).enumerate() {
-            if field(row, origin)? == "loc_book" {
-                let path = field(row, url)?;
-                self.managed(path)?;
-                file_type(path)?;
-                files.push((id, path.to_owned()));
+        let (manifest, metadata) = if legacy {
+            let xml = settings.as_str().ok_or("无效偏好设置")?;
+            ("config.xml", xml.as_bytes().to_vec())
+        } else {
+            let books: Rows = serde_json::from_slice(&data["books"])?;
+            let url = index(&books[0], "bookUrl")?;
+            let origin = index(&books[0], "origin")?;
+            for (id, row) in books.iter().skip(1).enumerate() {
+                if field(row, origin)? == "loc_book" {
+                    let path = field(row, url)?;
+                    self.managed(path)?;
+                    file_type(path)?;
+                    files.push((id, path.to_owned()));
+                }
             }
-        }
-        // Only export user edits tied to live chapters. Other cache entries can contain credentials.
-        let mut edits = BTreeMap::<String, BTreeMap<i32, String>>::new();
-        let mut stmt = self.db.prepare(
+            // Only export user edits tied to live chapters. Other cache entries can contain credentials.
+            let mut edits = BTreeMap::<String, BTreeMap<i32, String>>::new();
+            let mut stmt = self.db.prepare(
             "SELECT c.bookUrl,c.[index],t.value FROM chapters c JOIN caches t
              ON t.key='edit:text:' || length(CAST(c.bookUrl AS BLOB)) || ':' || c.bookUrl || ':' || c.url",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            edits
-                .entry(row.get(0)?)
-                .or_default()
-                .insert(row.get(1)?, row.get(2)?);
-        }
-        let metadata = serde_json::to_vec(&serde_json::json!({
-            "schema":self.catalog.version,"settings":settings,"edits":edits
-        }))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                edits
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .insert(row.get(1)?, row.get(2)?);
+            }
+            let metadata = serde_json::to_vec(&serde_json::json!({
+                "schema":self.catalog.version,"settings":settings,"edits":edits
+            }))?;
+            ("manifest.json", metadata)
+        };
         if size + metadata.len() as u64 > LIMIT {
             return Err("备份元数据过大".into());
         }
@@ -118,7 +134,7 @@ impl Store {
             let path = tmp.path().join("FunRead.zip");
             let mut archive = ZipWriter::new(File::create_new(&path)?);
             let options = SimpleFileOptions::default();
-            archive.start_file("manifest.json", options)?;
+            archive.start_file(manifest, options)?;
             archive.write_all(&metadata)?;
             for (table, bytes) in data {
                 archive.start_file(format!("{table}.json"), options)?;
@@ -176,6 +192,9 @@ impl Store {
         }
         let mut data = BTreeMap::new();
         for &table in TABLES {
+            if table == "search_keywords" && !names.contains("search_keywords.json") {
+                continue;
+            }
             let rows: Rows = serde_json::from_slice(&read(&format!("{table}.json"))?)?;
             if rows.is_empty() {
                 return Err("备份缺少表结构".into());
@@ -251,7 +270,9 @@ impl Store {
         let mut restore = || -> Result<()> {
             let mut groups = 0i64;
             for &table in TABLES {
-                let rows = snapshot.data.remove(table).ok_or("缺少备份表")?;
+                let Some(rows) = snapshot.data.remove(table) else {
+                    continue;
+                };
                 let names = &rows[0];
                 let schema = self
                     .db
@@ -380,6 +401,10 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
             "replaceRule.json",
             r#"[{"id":8,"order":23,"name":"r","pattern":"a"}]"#,
         ),
+        (
+            "searchHistory.json",
+            r#"[{"word":"冬","usage":1,"lastUseTime":123}]"#,
+        ),
         ("servers.json", "secret"),
     ] {
         zip.start_file(name, SimpleFileOptions::default())?;
@@ -413,6 +438,21 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     assert_eq!(row, (1, 4, r#"{"useReplaceRule":false}"#.into()));
     assert_eq!(
         store
+            .db
+            .query_row("SELECT sortOrder FROM replace_rules WHERE id=8", [], |r| {
+                r.get::<_, i32>(0)
+            })?,
+        23
+    );
+    let write = store.snapshot(Value::from("<map/>"), true)?;
+    let exported: Value = serde_json::from_str(&write()?)?;
+    let copy = Store::prepare_snapshot(root, exported[0].as_str().unwrap(), &[])?;
+    assert_eq!(copy.data["search_keywords"].len(), 2);
+    assert_eq!(copy.data["books"].len(), 2);
+    let mut target = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    target.restore_snapshot(copy)?;
+    assert_eq!(
+        target
             .db
             .query_row("SELECT sortOrder FROM replace_rules WHERE id=8", [], |r| {
                 r.get::<_, i32>(0)

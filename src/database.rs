@@ -222,12 +222,12 @@ pub(crate) fn library(input: &[u8]) -> String {
             let commit = Store::prepare_import(url, filename, time, &patterns, pages)?;
             return commit(committed(id)?.get_mut(&id).ok_or("Closed database")?);
         }
-        if action == "backup" {
+        if matches!(action, "backup" | "backupAndroid") {
             let settings = serde_json::from_str(args.get())?;
             let write = committed(id)?
                 .get(&id)
                 .ok_or("书库已关闭")?
-                .snapshot(settings)?;
+                .snapshot(settings, action == "backupAndroid")?;
             return write();
         }
         if action == "restore" {

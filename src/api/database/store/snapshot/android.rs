@@ -12,6 +12,7 @@ fn filename(table: &str) -> &str {
         "dictRules" => "dictRule",
         "rssStars" => "rssStar",
         "ruleSubs" => "sourceSub",
+        "search_keywords" => "searchHistory",
         _ => table,
     }
 }
@@ -123,4 +124,44 @@ pub(super) fn prepare(
         local: Default::default(),
         edits: Default::default(),
     })
+}
+
+pub(super) fn export(table: &'static str, bytes: &[u8]) -> Result<(&'static str, Vec<u8>)> {
+    let rows: super::Rows = serde_json::from_slice(bytes)?;
+    let columns = &rows[0];
+    let mut records = Vec::new();
+    for row in rows.iter().skip(1) {
+        if table == "books" && row[super::index(columns, "origin")?] == "loc_book" {
+            continue;
+        }
+        let mut record = serde_json::Map::new();
+        for (column, value) in columns.iter().zip(row) {
+            if value.is_null() {
+                continue;
+            }
+            let mut key = column.as_str().ok_or("无效字段名")?;
+            if table == "replace_rules" && key == "sortOrder" {
+                key = "order";
+            }
+            let value = match key {
+                "canUpdate" | "enableRefresh" | "show" | "enabled" | "enabledExplore"
+                | "enabledCookieJar" | "singleUrl" | "enableJs" | "loadWithBaseUrl"
+                | "scopeTitle" | "scopeContent" | "isEnabled" | "isRegex" | "autoUpdate"
+                | "enable" => Value::Bool(value == 1),
+                "readConfig" if table == "books" => {
+                    serde_json::from_str(value.as_str().ok_or("无效阅读配置")?)?
+                }
+                "ruleExplore" | "ruleSearch" | "ruleBookInfo" | "ruleToc" | "ruleContent"
+                | "ruleReview"
+                    if table == "book_sources" =>
+                {
+                    serde_json::from_str(value.as_str().ok_or("无效书源规则")?)?
+                }
+                _ => value.clone(),
+            };
+            record.insert(key.to_owned(), value);
+        }
+        records.push(record);
+    }
+    Ok((filename(table), serde_json::to_vec(&records)?))
 }
