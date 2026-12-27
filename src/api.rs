@@ -28,6 +28,7 @@ mod script;
 pub mod search;
 pub mod shelf;
 mod source_draft;
+mod source_policy;
 pub mod sources;
 pub(crate) mod tap;
 pub mod theme;
@@ -57,6 +58,7 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
             serde_json::to_string(&pages::measured_pages(height, &lines)?)
         }
         24 => return feeds::parse(bytes),
+        39 => return source_policy::decide(bytes),
         38 => {
             let (text, mode): (String, i32) = serde_json::from_slice(bytes).ok()?;
             let tokens = rules::split_rule(&text.encode_utf16().collect::<Vec<_>>(), mode, false);
