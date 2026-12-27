@@ -1,3 +1,4 @@
+mod android;
 use super::{Result, Store, arguments};
 use rusqlite::params_from_iter;
 use serde_json::Value;
@@ -53,6 +54,7 @@ pub(crate) struct Snapshot {
     data: BTreeMap<String, Rows>,
     local: HashMap<String, (TempDir, String)>,
     settings: Value,
+    android_skipped: Option<usize>,
     edits: HashMap<String, HashMap<i32, String>>,
 }
 
@@ -144,6 +146,7 @@ impl Store {
             return Err("请先把备份复制到应用目录".into());
         }
         let mut zip = ZipArchive::new(File::open(path)?)?;
+        let names: HashSet<String> = zip.file_names().map(str::to_owned).collect();
         let mut budget = LIMIT;
         let mut read = |name: &str| -> Result<Vec<u8>> {
             let file = zip.by_name(name)?;
@@ -156,6 +159,9 @@ impl Store {
             }
             Ok(bytes)
         };
+        if !names.contains("manifest.json") {
+            return android::prepare(&names, read, exclude);
+        }
         let mut metadata: Value = serde_json::from_slice(&read("manifest.json")?)?;
         if metadata["schema"] != super::CATALOG.as_ref().ok_or("未加载数据库")?.version {
             return Err("备份数据版本不符".into());
@@ -222,6 +228,7 @@ impl Store {
             None => HashMap::new(),
         };
         Ok(Snapshot {
+            android_skipped: None,
             edits,
             data,
             local,
@@ -337,10 +344,71 @@ impl Store {
                 let _ = dir.keep();
             }
         }
-        Ok(format!(
-            "[{},{}]",
-            serde_json::json!({"books":accepted.len(),"settings":snapshot.settings}),
-            std::str::from_utf8(&changed)?
-        ))
+        let mut summary = serde_json::json!({"books":accepted.len(),"settings":snapshot.settings});
+        if let Some(skipped) = snapshot.android_skipped {
+            summary["androidLocalSkipped"] = skipped.into();
+        }
+        Ok(format!("[{},{}]", summary, std::str::from_utf8(&changed)?))
     }
+}
+
+#[test]
+fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("library.db");
+    let mut store = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    let root = store.backup_root()?;
+    let stage = root.join("import");
+    fs::create_dir_all(&stage)?;
+    let file = stage.join("backup.zip");
+    let mut zip = ZipWriter::new(File::create(&file)?);
+    for (name, text) in [
+        (
+            "config.xml",
+            r#"<map><int name="ttsTimer" value="12"/><string name="webDavPassword">secret</string></map>"#,
+        ),
+        (
+            "bookshelf.json",
+            r#"[{"origin":"loc_book","bookUrl":"/other/private.txt"},{"origin":"https://s","bookUrl":"https://s/b","name":"山","durChapterIndex":4,"readConfig":{"useReplaceRule":false}}]"#,
+        ),
+        (
+            "replaceRule.json",
+            r#"[{"id":8,"order":23,"name":"r","pattern":"a"}]"#,
+        ),
+        ("servers.json", "secret"),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(text.as_bytes())?;
+    }
+    zip.finish()?;
+    let load =
+        |exclude: &[String]| Store::prepare_snapshot(root.clone(), file.to_str().unwrap(), exclude);
+    let skipped = store.restore_snapshot(load(&["books".into(), "settings".into()])?)?;
+    assert!(!skipped.contains("ttsTimer"));
+    let result: Value = serde_json::from_str(&store.restore_snapshot(load(&[])?)?)?;
+    assert_eq!(result[0]["settings"], serde_json::json!({"ttsTimer":12}));
+    assert_eq!(result[0]["androidLocalSkipped"], 1);
+    assert_eq!(result[0]["books"], 1);
+    store.restore_snapshot(load(&[])?)?;
+    let row = store.db.query_row(
+        "SELECT count(*),durChapterIndex,readConfig FROM books",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    assert_eq!(row, (1, 4, r#"{"useReplaceRule":false}"#.into()));
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT sortOrder FROM replace_rules WHERE id=8", [], |r| {
+                r.get::<_, i32>(0)
+            })?,
+        23
+    );
+    Ok(())
 }

@@ -1,0 +1,124 @@
+use super::{Result, Snapshot, TABLES, Value};
+use std::collections::{BTreeMap, HashSet};
+
+fn filename(table: &str) -> &str {
+    match table {
+        "books" => "bookshelf",
+        "book_sources" => "bookSource",
+        "book_groups" => "bookGroup",
+        "bookmarks" => "bookmark",
+        "replace_rules" => "replaceRule",
+        "txtTocRules" => "txtTocRule",
+        "dictRules" => "dictRule",
+        "rssStars" => "rssStar",
+        "ruleSubs" => "sourceSub",
+        _ => table,
+    }
+}
+
+fn preferences(bytes: &[u8]) -> Result<Value> {
+    let xml = roxmltree::Document::parse(std::str::from_utf8(bytes)?)?;
+    let root = xml.root_element();
+    if !root.has_tag_name("map") {
+        return Err("旧版偏好格式无效".into());
+    }
+    let mut values = serde_json::Map::new();
+    for node in root.children().filter(|n| n.is_element()) {
+        let Some(name) = node.attribute("name") else {
+            continue;
+        };
+        let raw = node.attribute("value").unwrap_or_default();
+        let value = match node.tag_name().name() {
+            "boolean" => Value::from(raw.parse::<bool>()?),
+            "int" => Value::from(raw.parse::<i32>()?),
+            "string" if name == "defaultHomePage" => Value::from(node.text().unwrap_or_default()),
+            _ => continue,
+        };
+        values.insert(name.to_owned(), value);
+    }
+    Ok(Value::Object(values))
+}
+
+fn column(field: &Value, record: &Value) -> Result<Value> {
+    let key = field["fieldPath"].as_str().ok_or("缺少原版字段名")?;
+    let value = &record[key];
+    if value.is_null() {
+        if field["notNull"] == false {
+            return Ok(Value::Null);
+        }
+        return match field["defaultValue"].as_str() {
+            Some("''") => Ok(Value::from("")),
+            Some(s) if s.starts_with('\x27') && s.ends_with('\x27') => {
+                Ok(Value::from(&s[1..s.len() - 1]))
+            }
+            Some(n) => Ok(Value::from(n.parse::<i64>()?)),
+            None => Err(format!("旧版备份缺少字段 {key}").into()),
+        };
+    }
+    match field["affinity"].as_str() {
+        Some("INTEGER") if value.is_i64() || value.is_boolean() => Ok(value.clone()),
+        Some("TEXT") if value.is_string() => Ok(value.clone()),
+        Some("TEXT") if value.is_object() || value.is_array() => Ok(Value::from(value.to_string())),
+        _ => Err(format!("旧版备份字段类型不符 {key}").into()),
+    }
+}
+
+pub(super) fn prepare(
+    names: &HashSet<String>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    exclude: &[String],
+) -> Result<Snapshot> {
+    if !names.contains("config.xml") && !names.contains("bookshelf.json") {
+        return Err("不是可识别的趣读备份".into());
+    }
+    let skip = |table: &str| exclude.iter().any(|key| key == table);
+    let schema: Value = serde_json::from_str(super::super::super::SCHEMA)?;
+    let entities = schema["database"]["entities"]
+        .as_array()
+        .ok_or("缺少书库结构")?;
+    let mut data = BTreeMap::new();
+    let mut skipped = 0;
+    for &table in TABLES {
+        let entity = entities
+            .iter()
+            .find(|e| e["tableName"] == table)
+            .ok_or("缺少书库表")?;
+        let fields = entity["fields"].as_array().ok_or("缺少书库字段")?;
+        let mut rows = vec![fields.iter().map(|f| f["columnName"].clone()).collect()];
+        let file = format!("{}.json", filename(table));
+        // Android backups only include bookshelf metadata, never chapters or private book files.
+        if table != "chapters" && !skip(table) && names.contains(&file) {
+            let records: Vec<Value> = serde_json::from_slice(&read(&file)?)?;
+            for record in records {
+                if !record.is_object() {
+                    return Err(format!("备份记录格式无效 {file}").into());
+                }
+                if table == "books"
+                    && (record["origin"].is_null() || record["origin"] == "loc_book")
+                {
+                    skipped += 1;
+                    continue;
+                }
+                rows.push(
+                    fields
+                        .iter()
+                        .map(|field| column(field, &record))
+                        .collect::<Result<_>>()?,
+                );
+            }
+        }
+        data.insert(table.to_owned(), rows);
+    }
+    let settings = if !skip("settings") && names.contains("config.xml") {
+        preferences(&read("config.xml")?)?
+    } else {
+        serde_json::json!({})
+    };
+    Ok(Snapshot {
+        data,
+        settings,
+        android_skipped: Some(skipped),
+        local: Default::default(),
+        edits: Default::default(),
+    })
+}
