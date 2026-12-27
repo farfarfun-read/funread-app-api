@@ -22,7 +22,17 @@ const HELPERS: &str = r#"
 if (globalThis.source && typeof source === 'object') {
     source.getVariable = () => source.variable ?? '';
 }
+const savedValues = Object.assign(Object.create(null), globalThis.ruleValues);
+const ruleChanges = Object.create(null);
 globalThis.java = Object.freeze({
+    get(key) {
+        if (key === 'bookName' && book) return book.name ?? '';
+        if (key === 'title' && chapter) return chapter.title ?? '';
+        return ruleChanges[key] ?? savedValues[key] ?? '';
+    },
+    put(key, value) {
+        return ruleChanges[String(key)] = String(value);
+    },
     ajax(address) {
         const reply=cachedGet(String(address));
         if(reply==null) throw new Error('Waiting for response');
@@ -56,6 +66,7 @@ fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
         .into_object()
         .ok_or(rquickjs::Error::Exception)?;
     for name in [
+        "ruleValues",
         "result",
         "baseUrl",
         "key",
@@ -177,10 +188,20 @@ fn run(input: &[u8], pending: Arc<Mutex<Option<String>>>) -> Option<String> {
                 return resolve(&ctx, &request);
             }
             let result: Value = ctx.eval(request.script.as_str()).ok()?;
-            match ctx.json_stringify(result).ok()? {
-                None => Some("null".to_owned()),
-                Some(json) => json.to_string().ok(),
+            let output = match ctx.json_stringify(result).ok()? {
+                None => "null".to_owned(),
+                Some(json) => json.to_string().ok()?,
+            };
+            let changes: Value = ctx.eval("ruleChanges").ok()?;
+            let json = ctx.json_stringify(changes).ok()??.to_string().ok()?;
+            if json == "{}" {
+                return Some(output);
             }
+            if json.len() > 65536 {
+                return None;
+            }
+            let values: HashMap<String, String> = serde_json::from_str(&json).ok()?;
+            (values.len() <= 128).then(|| format!(r#""variables",{output},{json}"#))
         })
         .filter(|s| s.len() <= 8 << 20)
 }
@@ -235,6 +256,12 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
     let request = serde_json::json!({"variables":{},"page":1,"library":"","url":false,
         "script":"java.ajax('/chapter')","replies":{"/chapter":"一"}});
     assert_eq!(execute(&serde_json::to_vec(&request).unwrap()), r#"["一"]"#);
+    assert_eq!(
+        evaluate("java.put('x','雪'); java.get('x')", false),
+        r#"["variables","雪",{"x":"雪"}]"#
+    );
+    assert_eq!(evaluate("java.get('x')", false), r#"[""]"#);
+    assert_eq!(evaluate("java.get('constructor')", false), r#"[""]"#);
     assert_eq!(evaluate("typeof extra", false), r#"["undefined"]"#);
     assert_eq!(
         evaluate(
