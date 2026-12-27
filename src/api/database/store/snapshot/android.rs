@@ -31,7 +31,9 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
         let value = match node.tag_name().name() {
             "boolean" => Value::from(raw.parse::<bool>()?),
             "int" => Value::from(raw.parse::<i32>()?),
-            "string" if name == "defaultHomePage" => Value::from(node.text().unwrap_or_default()),
+            "string" if matches!(name, "defaultHomePage" | "progressBarBehavior") => {
+                Value::from(node.text().unwrap_or_default())
+            }
             _ => continue,
         };
         values.insert(name.to_owned(), value);
