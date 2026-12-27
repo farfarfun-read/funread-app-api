@@ -35,7 +35,8 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
             "string"
                 if matches!(
                     name,
-                    "themeMode"
+                    "doubleHorizontalPage"
+                        | "themeMode"
                         | "defaultHomePage"
                         | "progressBarBehavior"
                         | "prevKeyCodes"
