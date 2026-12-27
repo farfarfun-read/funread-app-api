@@ -93,7 +93,20 @@ impl Store {
         }
         let mut files = Vec::new();
         let (manifest, metadata) = if legacy {
-            let xml = settings.as_str().ok_or("无效偏好设置")?;
+            let xml = settings
+                .as_str()
+                .or_else(|| settings["xml"].as_str())
+                .ok_or("无效偏好设置")?;
+            for key in ["readConfig", "shareReadConfig", "themeConfig"] {
+                if let Some(value) = settings.get(key) {
+                    let bytes = serde_json::to_vec(value)?;
+                    if bytes.len() > 1024 * 1024 {
+                        return Err("配置文件过大".into());
+                    }
+                    size += bytes.len() as u64;
+                    data.insert(key, bytes);
+                }
+            }
             ("config.xml", xml.as_bytes().to_vec())
         } else {
             let books: Rows = serde_json::from_slice(&data["books"])?;
@@ -409,6 +422,10 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
             "searchHistory.json",
             r#"[{"word":"冬","usage":1,"lastUseTime":123}]"#,
         ),
+        (
+            "readConfig.json",
+            r##"[{"textSize":22,"bgStr":"#FFFFFF"}]"##,
+        ),
         ("servers.json", "secret"),
     ] {
         zip.start_file(name, SimpleFileOptions::default())?;
@@ -423,8 +440,12 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     );
     let skipped = store.restore_snapshot(load(&["books".into(), "settings".into()])?)?;
     assert!(!skipped.contains("ttsTimer"));
+    assert!(!skipped.contains("textSize"));
     let result: Value = serde_json::from_str(&store.restore_snapshot(load(&[])?)?)?;
-    assert_eq!(result[0]["settings"], serde_json::json!({"ttsTimer":12}));
+    assert_eq!(
+        result[0]["settings"],
+        serde_json::json!({"ttsTimer":12,"readConfig":[{"textSize":22,"bgStr":"#FFFFFF"}]})
+    );
     assert_eq!(result[0]["androidLocalPending"], 1);
     assert_eq!(result[0]["books"], 2);
     assert!(

@@ -35,7 +35,11 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
             "string"
                 if matches!(
                     name,
-                    "defaultHomePage" | "progressBarBehavior" | "prevKeyCodes" | "nextKeyCodes"
+                    "themeMode"
+                        | "defaultHomePage"
+                        | "progressBarBehavior"
+                        | "prevKeyCodes"
+                        | "nextKeyCodes"
                 ) =>
             {
                 Value::from(node.text().unwrap_or_default())
@@ -125,11 +129,22 @@ pub(super) fn prepare(
         }
         data.insert(table.to_owned(), rows);
     }
-    let settings = if !skip("settings") && names.contains("config.xml") {
+    let mut settings = if !skip("settings") && names.contains("config.xml") {
         preferences(&read("config.xml")?)?
     } else {
         serde_json::json!({})
     };
+    if !skip("settings") {
+        for key in ["readConfig", "shareReadConfig", "themeConfig"] {
+            let file = format!("{key}.json");
+            if names.contains(&file) {
+                let bytes = read(&file)?;
+                if bytes.len() <= 1024 * 1024 {
+                    settings[key] = serde_json::from_slice(&bytes)?;
+                }
+            }
+        }
+    }
     Ok(Snapshot {
         data,
         settings,
