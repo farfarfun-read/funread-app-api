@@ -32,7 +32,12 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
         let value = match node.tag_name().name() {
             "boolean" => Value::from(raw.parse::<bool>()?),
             "int" => Value::from(raw.parse::<i32>()?),
-            "string" if matches!(name, "defaultHomePage" | "progressBarBehavior") => {
+            "string"
+                if matches!(
+                    name,
+                    "defaultHomePage" | "progressBarBehavior" | "prevKeyCodes" | "nextKeyCodes"
+                ) =>
+            {
                 Value::from(node.text().unwrap_or_default())
             }
             _ => continue,
