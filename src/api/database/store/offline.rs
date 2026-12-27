@@ -17,7 +17,57 @@ impl Store {
         Ok(file.parent().ok_or("无效书库路径")?.join("exports"))
     }
 
+    pub(super) fn chapter_edit(&self, url: &str, index: i32, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT value FROM caches WHERE key=? AND EXISTS
+             (SELECT 1 FROM chapters WHERE bookUrl=? AND [index]=? AND url=?)",
+                params![format!("edit:{}{}", prefix(url), key), url, index, key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(super) fn edit_chapter(&self, input: &[u8]) -> Result<usize> {
+        let (url, index, key, old, text): (String, i32, String, Option<String>, Option<String>) =
+            serde_json::from_slice(input)?;
+        if self.chapter_edit(&url, index, &key)? != old {
+            return Err("章节修改已更新，请重新打开".into());
+        }
+        let id = format!("edit:{}{}", prefix(&url), key);
+        if let Some(text) = text {
+            if text.trim().is_empty() || text.len() > 32 << 20 {
+                return Err("章节为空或过大".into());
+            }
+            let count = self.db.execute(
+                "INSERT OR REPLACE INTO caches(key,value,deadline)
+                 SELECT ?,?,0 FROM chapters WHERE bookUrl=? AND [index]=? AND url=?",
+                params![id, text, url, index, key],
+            )?;
+            if count != 1 {
+                return Err("章节已变更".into());
+            }
+            Ok(count)
+        } else if old.is_some() {
+            Ok(self.db.execute("DELETE FROM caches WHERE key=?", [id])?)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub(super) fn remove_chapter_edits(&self, url: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM caches WHERE substr(key,1,length(?1))=?1",
+            [format!("edit:{}", prefix(url))],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn cached_text(&self, url: &str, index: i32, key: &str) -> Result<Option<String>> {
+        if let Some(text) = self.chapter_edit(url, index, key)? {
+            return Ok(Some(text));
+        }
         Ok(self
             .db
             .query_row(
@@ -141,6 +191,12 @@ fn deleting_one_book_keeps_prefixed_books_and_nonreader_cache() -> Result<()> {
             .application("cacheText", br#"["a%",0,"old","s",7,"wrong"]"#)
             .is_err()
     );
+    let edit = br#"["a%",0,"x",null,"new"]"#;
+    store.application("editChapter", edit)?;
+    assert!(store.application("editChapter", edit).is_err());
+    assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("new"));
+    store.application("editChapter", br#"["a%",0,"x","new",null]"#)?;
+    assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("snow"));
     store.application("clearText", br#"["a%"]"#)?;
     assert!(store.cached_text(urls[0], 0, "x")?.is_none());
     assert_eq!(store.cached_text(urls[1], 0, "x")?.as_deref(), Some("snow"));

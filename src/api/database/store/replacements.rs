@@ -168,15 +168,25 @@ fn export(rows: &[Replacement]) -> Result<Vec<u8>> {
 impl Store {
     pub(crate) fn text_filter(
         &self,
+        url: &str,
         name: &str,
         origin: &str,
     ) -> Result<impl Fn(String, bool) -> Result<String> + use<>> {
+        let enabled = self.db.query_row(
+            "SELECT CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.useReplaceRule') END
+             FROM books WHERE bookUrl=? AND origin=?",
+            (url, origin),
+            |row| row.get::<_, Option<bool>>(0),
+        ).optional()?.flatten().unwrap_or(!(origin == "loc_book" && url.ends_with(".epub")));
         let rules = self
             .db
             .prepare_cached(&self.catalog.queries["ReplaceRule.findEnabledByScope"])?
             .query_map((name, origin, name, origin), Replacement::read)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(move |mut text: String, title: bool| {
+            if !enabled {
+                return Ok(text);
+            }
             for rule in &rules {
                 if if title {
                     rule.scope_title

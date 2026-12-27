@@ -52,6 +52,10 @@ impl Store {
                     let (url,): (String,) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.source_variable(&url)?)?
                 }
+                "chapterEdit" => {
+                    let (url, index, key): (String, i32, String) = serde_json::from_slice(input)?;
+                    serde_json::to_vec(&self.chapter_edit(&url, index, &key)?)?
+                }
                 "cachedText" => {
                     let (url, index, key): (String, i32, String) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.cached_text(&url, index, &key)?)?
@@ -92,6 +96,20 @@ impl Store {
     fn change(&self, action: &str, input: &[u8]) -> Result<Vec<u8>> {
         let queries = &self.catalog.queries;
         let count = match action {
+            "editChapter" => self.edit_chapter(input)?,
+            "bookReplace" => {
+                let (url, origin, config, enabled): (String, String, Option<String>, bool) =
+                    serde_json::from_slice(input)?;
+                let count = self.db.execute(
+                    "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
+                     json_object('useReplaceRule',json(?))) WHERE bookUrl=? AND origin=? AND readConfig IS ?",
+                    params![enabled.to_string(), url, origin, config],
+                )?;
+                if count != 1 {
+                    return Err("书籍设置已变更".into());
+                }
+                count
+            }
             "syncProgress" => return self.remote_progress(input),
             "cacheText" | "cacheMedia" => self.store_chapter(action == "cacheMedia", input)?,
             "clearText" => {
@@ -363,6 +381,7 @@ impl Store {
                 let (url, origin, name, author): (String, String, String, String) =
                     serde_json::from_slice(input)?;
                 self.clear_text(&url)?;
+                self.remove_chapter_edits(&url)?;
                 let count = self.db.execute(
                     "DELETE FROM books WHERE bookUrl=? AND origin=? AND name=? AND author=?",
                     (url, origin, name, author),

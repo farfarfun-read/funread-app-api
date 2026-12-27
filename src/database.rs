@@ -94,10 +94,11 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         writeln!(file, "{}  {}", task.title, task.author)?;
         None
     };
-    let filter = committed(id)?
-        .get(&id)
-        .ok_or("书库已关闭")?
-        .text_filter(&task.title, &task.origin)?;
+    let filter = committed(id)?.get(&id).ok_or("书库已关闭")?.text_filter(
+        &task.url,
+        &task.title,
+        &task.origin,
+    )?;
     for (index, key, title, volume) in task.entries {
         let body = if volume && task.origin != "loc_book" {
             String::new()
@@ -185,12 +186,12 @@ pub(crate) fn library(input: &[u8]) -> String {
             return Ok(format!("[{},[]]", Store::preview_replacement(args.get())?));
         }
         if action == "filteredText" {
-            let (name, origin, title, text): (String, String, bool, Vec<String>) =
+            let (url, name, origin, title, text): (String, String, String, bool, Vec<String>) =
                 serde_json::from_str(args.get())?;
             let filter = committed(id)?
                 .get(&id)
                 .ok_or("书库已关闭")?
-                .text_filter(&name, &origin)?;
+                .text_filter(&url, &name, &origin)?;
             let values = text
                 .into_iter()
                 .map(|s| filter(s, title))

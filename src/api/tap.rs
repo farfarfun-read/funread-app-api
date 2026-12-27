@@ -23,7 +23,7 @@ pub(crate) fn tap_zone(x: f32, y: f32, width: f32, height: f32, interrupted: boo
 pub(crate) fn action(zone: i32, actions: &[i32; 9], playing: bool) -> i32 {
     match actions.get(zone as usize).copied() {
         Some(13) if !playing => 14, // Resume, distinct from pause. Only 13 is persisted.
-        Some(action @ 0..=13) => action,
+        Some(action @ (0..=13 | 15..=20)) => action,
         _ => -1,
     }
 }
@@ -42,7 +42,8 @@ mod tests {
 
     #[test]
     fn resume_is_only_available_through_the_playback_toggle() {
-        let actions = [13, 14, -1, 2, 0, 1, 8, 12, 10];
+        let actions = [13, 14, -1, 2, 0, 1, 8, 12, 20];
+        assert_eq!(action(8, &actions, true), 20);
         assert_eq!(action(-1, &actions, false), -1);
         assert_eq!(action(0, &actions, false), 14);
         assert_eq!(action(0, &actions, true), 13);

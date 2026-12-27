@@ -153,6 +153,7 @@ impl Store {
                 )?;
             }
             self.clear_text(&old)?;
+            self.remove_chapter_edits(&old)?;
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [&old])?;
             self.db.execute("UPDATE books SET bookUrl=?,origin=?,originName=?,tocUrl=?,intro=?,coverUrl=?,type=?,

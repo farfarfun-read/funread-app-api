@@ -556,6 +556,7 @@ impl Store {
              WHERE b.bookUrl=?1 AND b.origin='loc_book' AND c.[index]=?2 AND c.url=?3",
             params![url,index,key], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         self.managed(&url)?;
+        let edit = self.chapter_edit(&url, index, key)?;
         Ok(move || {
             let path = Path::new(&url);
             let mut file = BufReader::new(File::open(path)?);
@@ -597,7 +598,7 @@ impl Store {
                 }
                 _ => return Err("无法识别电子书格式".into()),
             };
-            Ok((text, images))
+            Ok((edit.unwrap_or(text), images))
         })
     }
 }
