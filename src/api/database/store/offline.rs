@@ -185,8 +185,9 @@ impl Store {
     pub(super) fn cached_pages(&self, input: &[u8]) -> Result<Vec<u8>> {
         let (url,): (String,) = serde_json::from_slice(input)?;
         let mut stmt = self.db.prepare_cached(
-            "SELECT c.[index] FROM chapters c JOIN caches t ON t.key=?2 || c.url
-            WHERE c.bookUrl=?1 ORDER BY c.[index]",
+            "SELECT c.[index] FROM chapters c WHERE c.bookUrl=?1 AND EXISTS (
+                SELECT 1 FROM caches t WHERE t.key IN (?2 || c.url, 'edit:' || ?2 || c.url)
+            ) ORDER BY c.[index]",
         )?;
         let indices = stmt
             .query_map((&url, prefix(&url)), |r| r.get::<_, i32>(0))?
@@ -227,6 +228,11 @@ fn deleting_one_book_keeps_prefixed_books_and_nonreader_cache() -> Result<()> {
     store.application("editChapter", edit)?;
     assert!(store.application("editChapter", edit).is_err());
     assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("new"));
+    assert_eq!(store.cached_pages(br#"["a%"]"#)?, b"[0]");
+    store.application("clearText", br#"["a%"]"#)?;
+    assert_eq!(store.cached_pages(br#"["a%"]"#)?, b"[0]");
+    assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("new"));
+    store.application("cacheText", br#"["a%",0,"x","s",7,"snow"]"#)?;
     store.application("editChapter", br#"["a%",0,"x","new",null,null]"#)?;
     assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("snow"));
     store.application("clearText", br#"["a%"]"#)?;

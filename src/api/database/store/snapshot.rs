@@ -53,6 +53,7 @@ pub(crate) struct Snapshot {
     data: BTreeMap<String, Rows>,
     local: HashMap<String, (TempDir, String)>,
     settings: Value,
+    edits: HashMap<String, HashMap<i32, String>>,
 }
 
 impl Store {
@@ -90,7 +91,25 @@ impl Store {
                 files.push((id, path.to_owned()));
             }
         }
-        let version = self.catalog.version;
+        // Only export user edits tied to live chapters. Other cache entries can contain credentials.
+        let mut edits = BTreeMap::<String, BTreeMap<i32, String>>::new();
+        let mut stmt = self.db.prepare(
+            "SELECT c.bookUrl,c.[index],t.value FROM chapters c JOIN caches t
+             ON t.key='edit:text:' || length(CAST(c.bookUrl AS BLOB)) || ':' || c.bookUrl || ':' || c.url",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            edits
+                .entry(row.get(0)?)
+                .or_default()
+                .insert(row.get(1)?, row.get(2)?);
+        }
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "schema":self.catalog.version,"settings":settings,"edits":edits
+        }))?;
+        if size + metadata.len() as u64 > LIMIT {
+            return Err("备份元数据过大".into());
+        }
         Ok(move || {
             fs::create_dir_all(&root)?;
             let tmp = tempfile::tempdir_in(&root)?;
@@ -98,10 +117,7 @@ impl Store {
             let mut archive = ZipWriter::new(File::create_new(&path)?);
             let options = SimpleFileOptions::default();
             archive.start_file("manifest.json", options)?;
-            serde_json::to_writer(
-                &mut archive,
-                &serde_json::json!({"schema":version,"settings":settings}),
-            )?;
+            archive.write_all(&metadata)?;
             for (table, bytes) in data {
                 archive.start_file(format!("{table}.json"), options)?;
                 archive.write_all(&bytes)?;
@@ -140,7 +156,7 @@ impl Store {
             }
             Ok(bytes)
         };
-        let metadata: Value = serde_json::from_slice(&read("manifest.json")?)?;
+        let mut metadata: Value = serde_json::from_slice(&read("manifest.json")?)?;
         if metadata["schema"] != super::CATALOG.as_ref().ok_or("未加载数据库")?.version {
             return Err("备份数据版本不符".into());
         }
@@ -201,7 +217,12 @@ impl Store {
                 i == 1 || row.get(origin).and_then(Value::as_str) != Some("loc_book")
             });
         }
+        let edits = match metadata.get_mut("edits") {
+            Some(value) => serde_json::from_value(value.take())?,
+            None => HashMap::new(),
+        };
         Ok(Snapshot {
+            edits,
             data,
             local,
             settings: if skip("settings") {
@@ -276,10 +297,31 @@ impl Store {
                         if !accepted.contains(old) {
                             continue;
                         }
+                        let n = i32::try_from(
+                            row[index(names, "index")?].as_u64().ok_or("章节编号无效")?,
+                        )?;
+                        let edit = snapshot
+                            .edits
+                            .get_mut(old)
+                            .and_then(|edits| edits.remove(&n));
                         if let Some((_, new)) = snapshot.local.get(old) {
-                            let n = row[index(names, "index")?].as_u64().ok_or("章节编号无效")?;
                             row[owner] = new.clone().into();
                             row[index(names, "url")?] = format!("{new}#{n}").into();
+                        }
+                        if let Some(body) = edit {
+                            let input = serde_json::to_vec(&(
+                                field(&row, owner)?,
+                                n,
+                                field(&row, index(names, "url")?)?,
+                                Value::Null,
+                                body,
+                                Value::Null,
+                            ))?;
+                            if stmt.execute(params_from_iter(arguments(row)?))? != 1 {
+                                return Err("修改过的章节已存在".into());
+                            }
+                            self.edit_chapter(&input)?;
+                            continue;
                         }
                     }
                     stmt.execute(params_from_iter(arguments(row)?))?;
