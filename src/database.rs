@@ -247,6 +247,11 @@ pub(crate) fn library(input: &[u8]) -> String {
                 .snapshot(settings, action == "backupAndroid")?;
             return write();
         }
+        if action == "backupAccounts" {
+            let (file, password): (String, String) = serde_json::from_str(args.get())?;
+            let root = committed(id)?.get(&id).ok_or("书库已关闭")?.backup_root()?;
+            return Store::backup_accounts(root, &file, &password);
+        }
         if action == "restore" {
             let (file, exclude): (String, Vec<String>) = serde_json::from_str(args.get())?;
             let root = committed(id)?.get(&id).ok_or("书库已关闭")?.backup_root()?;

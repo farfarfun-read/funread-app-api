@@ -1,3 +1,4 @@
+mod accounts;
 mod android;
 use super::{Result, Store, arguments};
 use rusqlite::params_from_iter;
@@ -169,22 +170,27 @@ impl Store {
         })
     }
 
-    pub(crate) fn prepare_snapshot(
-        root: PathBuf,
-        path: &str,
-        exclude: &[String],
-    ) -> Result<Snapshot> {
+    fn open_snapshot(root: PathBuf, path: &str) -> Result<(ZipArchive<File>, HashSet<String>)> {
         let path = fs::canonicalize(path)?;
         if path.parent().and_then(Path::parent) != Some(root.canonicalize()?.as_path()) {
             return Err("请先把备份复制到应用目录".into());
         }
-        let mut zip = ZipArchive::new(File::open(path)?)?;
+        let zip = ZipArchive::new(File::open(path)?)?;
         let mut names = HashSet::new();
         for name in zip.file_names() {
             if !names.insert(name?.into_owned()) {
                 return Err("备份文件名重复".into());
             }
         }
+        Ok((zip, names))
+    }
+
+    pub(crate) fn prepare_snapshot(
+        root: PathBuf,
+        path: &str,
+        exclude: &[String],
+    ) -> Result<Snapshot> {
+        let (mut zip, names) = Self::open_snapshot(root, path)?;
         let mut budget = LIMIT;
         let mut read = |name: &str| -> Result<Vec<u8>> {
             let file = zip.by_name(name)?;
