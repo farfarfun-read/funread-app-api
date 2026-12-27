@@ -18,8 +18,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: true
+      - name: Check out pinned Core
+        run: bash scripts/checkout-core.sh
       - name: Resolve dependency versions
         if: inputs.refresh_lock
         run: cargo fetch

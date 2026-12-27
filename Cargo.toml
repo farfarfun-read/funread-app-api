@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-funread_app_core = { path = "core" }
+funread_app_core = { path = "../funread-app-core" }
 encoding_rs = "0.8.44"
 rquickjs = { version = "0.15.0", features = ["bindgen"] }
 fancy-regex = "0.22.0"

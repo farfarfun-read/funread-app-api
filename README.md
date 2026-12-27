@@ -4,7 +4,7 @@
 
 ## 使用
 
-克隆时使用 `--recurse-submodules`，或执行 `git submodule update --init --recursive` 获取锁定的 [Core](https://github.com/farfarfun-read/funread-app-core)。库名为 `funread_app_api`。Android 由 [Flutter 应用](https://github.com/farfarfun-read/funread-app-flutter) 的构建钩子嵌入，同时提供各架构所需的归档解码库。
+从 [funread-dev](https://github.com/farfarfun-read/funread-dev) 获取同级目录 `apps/funread-app-api` 和 [`apps/funread-app-core`](https://github.com/farfarfun-read/funread-app-core)。单独克隆本仓时，在仓库根目录运行 `bash scripts/checkout-core.sh`，按 `core.rev` 下载同级 Core，需要 Git 2.49 或更新版本。库名为 `funread_app_api`。Android 由 [Flutter 应用](https://github.com/farfarfun-read/funread-app-flutter) 的构建钩子嵌入，同时提供各架构所需的归档解码库。
 
 `funread_json` 接收操作号与以 NUL 结尾的 UTF-8 JSON。非空结果由调用方复制后用 `funread_free` 释放一次。数据库操作通过 API 管理，调用方不得直接打开应用数据库。局域网服务只在用户主动开启后运行，配对设备能读写应用数据，仅限可信网络。
 

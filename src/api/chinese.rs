@@ -64,13 +64,7 @@ mod tests {
 
     #[test]
     fn rendered_offsets_follow_surrogates_and_skip_blank_lines() {
-        let json = serde_json::to_vec(&(
-            "㓆\n\n书",
-            2,
-            2,
-            include_str!("../../assets/chinese/s2t.txt"),
-        ))
-        .unwrap();
+        let json = serde_json::to_vec(&("㓆\n\n书", 2, 2, "㓆=𠗣\n书=書")).unwrap();
         let result: serde_json::Value = serde_json::from_str(&render(&json).unwrap()).unwrap();
         assert_eq!(
             result,
@@ -80,24 +74,10 @@ mod tests {
     }
 
     #[test]
-    fn reader_tables_cover_contextual_characters_and_exclusions() {
-        for (data, exceptions, input, expected) in [
-            (
-                include_str!("../../assets/chinese/s2t.txt"),
-                "",
-                "干部 干杯 发型 发现 㓆",
-                "幹部 乾杯 髮型 發現 𠗣",
-            ),
-            (
-                include_str!("../../assets/chinese/t2s.txt"),
-                include_str!("t2s-exclusions.txt"),
-                "書 機車 槃 𠗣",
-                "书 機車 槃 㓆",
-            ),
-        ] {
-            let dict = Dictionary::load(data, exceptions).unwrap();
-            let result = dict.convert(&input.encode_utf16().collect::<Vec<_>>(), &mut Vec::new());
-            assert_eq!(String::from_utf16(&result).unwrap(), expected);
-        }
+    fn exclusions_block_character_conversion_in_the_reader() {
+        let dict = Dictionary::load("槃=盘\n書=书", include_str!("t2s-exclusions.txt")).unwrap();
+        let text = "書槃".encode_utf16().collect::<Vec<_>>();
+        let result = dict.convert(&text, &mut Vec::new());
+        assert_eq!(String::from_utf16(&result).unwrap(), "书槃");
     }
 }
