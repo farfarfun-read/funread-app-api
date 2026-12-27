@@ -209,13 +209,25 @@ pub(crate) fn library(input: &[u8]) -> String {
             return Ok(format!("[{},[]]", serde_json::to_string(&entries)?));
         }
         if matches!(action, "importLocal" | "attachLocal") {
-            let (url, filename, time, pages, previous) = if action == "attachLocal" {
-                let (url, filename, time, pages, old) = serde_json::from_str(args.get())?;
-                (url, filename, time, pages, Some(old))
-            } else {
-                let (url, filename, time, pages) = serde_json::from_str(args.get())?;
-                (url, filename, time, pages, None)
-            };
+            #[derive(serde::Deserialize)]
+            struct Import {
+                url: String,
+                filename: String,
+                time: i64,
+                pages: Option<usize>,
+                #[serde(default)]
+                previous: Option<[String; 3]>,
+            }
+            let Import {
+                url,
+                filename,
+                time,
+                pages,
+                previous,
+            } = serde_json::from_str(args.get())?;
+            if (action == "attachLocal") != previous.is_some() {
+                return Err("缺少关联书籍信息或导入操作不匹配".into());
+            }
             committed(id)?
                 .get(&id)
                 .ok_or("Closed database")?
