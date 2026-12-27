@@ -177,8 +177,8 @@ impl Store {
             return Err("书籍地址不能为空".into());
         }
         Ok(self.db.execute(
-            "DELETE FROM caches WHERE substr(key,1,length(?1))=?1 OR substr(key,1,length(?2))=?2",
-            [prefix(url), media_prefix(url)],
+            "DELETE FROM caches WHERE substr(key,1,length(?1))=?1 OR substr(key,1,length(?2))=?2 OR key='downloadRange:'||?3",
+            [prefix(url), media_prefix(url),url.to_owned()],
         )?)
     }
 
@@ -224,12 +224,26 @@ fn deleting_one_book_keeps_prefixed_books_and_nonreader_cache() -> Result<()> {
             .application("cacheText", br#"["a%",0,"old","s",7,"wrong"]"#)
             .is_err()
     );
+    assert!(
+        store
+            .application("saveDownloadRange", br#"["a%","x","stale"]"#)
+            .is_err()
+    );
+    store.application("saveDownloadRange", br#"["a%","x","x"]"#)?;
+    assert_eq!(
+        store.application("downloadRange", br#"["a%"]"#)?,
+        r#"[["x","x"],[]]"#
+    );
     let edit = br#"["a%",0,"x",null,"new",["a","b"]]"#;
     store.application("editChapter", edit)?;
     assert!(store.application("editChapter", edit).is_err());
     assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("new"));
     assert_eq!(store.cached_pages(br#"["a%"]"#)?, b"[0]");
     store.application("clearText", br#"["a%"]"#)?;
+    assert_eq!(
+        store.application("downloadRange", br#"["a%"]"#)?,
+        "[null,[]]"
+    );
     assert_eq!(store.cached_pages(br#"["a%"]"#)?, b"[0]");
     assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("new"));
     store.application("cacheText", br#"["a%",0,"x","s",7,"snow"]"#)?;

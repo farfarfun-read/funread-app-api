@@ -47,6 +47,22 @@ impl Store {
                 "searchSources" => self.search_sources(serde_json::from_slice(input)?)?,
                 "cachedMedia" => self.media_list(input)?,
                 "liveMedia" => self.live_media()?,
+                "downloadRange" => {
+                    let (url,): (String,) = serde_json::from_slice(input)?;
+                    let range: Option<String> = self
+                        .db
+                        .query_row(
+                            "SELECT value FROM caches WHERE key='downloadRange:'||?",
+                            [url],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    serde_json::to_vec(
+                        &range
+                            .map(|s| serde_json::from_str::<[String; 2]>(&s))
+                            .transpose()?,
+                    )?
+                }
                 "cachedPages" => self.cached_pages(input)?,
                 "sourceVariable" => {
                     let (url,): (String,) = serde_json::from_slice(input)?;
@@ -121,6 +137,20 @@ impl Store {
             }
             "syncProgress" => return self.remote_progress(input),
             "cacheText" | "cacheMedia" => self.store_chapter(action == "cacheMedia", input)?,
+            "saveDownloadRange" => {
+                let (url, first, last): (String, String, String) = serde_json::from_slice(input)?;
+                let count = self.db.execute(
+                    "INSERT OR REPLACE INTO caches(key,value,deadline)
+                     SELECT 'downloadRange:'||?1,?4,0 WHERE EXISTS (
+                         SELECT 1 FROM chapters a JOIN chapters b ON a.bookUrl=b.bookUrl
+                         WHERE a.bookUrl=?1 AND a.url=?2 AND b.url=?3 AND a.[index]<=b.[index])",
+                    params![url, first, last, serde_json::to_string(&[&first, &last])?],
+                )?;
+                if count != 1 {
+                    return Err("下载目录已变更".into());
+                }
+                count
+            }
             "clearText" => {
                 let (url,): (String,) = serde_json::from_slice(input)?;
                 self.clear_text(&url)?
