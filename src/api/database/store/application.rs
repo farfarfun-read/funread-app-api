@@ -52,6 +52,15 @@ impl Store {
                     let (url,): (String,) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.source_variable(&url)?)?
                 }
+                "hasDirectory" => {
+                    let (url,): (String,) = serde_json::from_slice(input)?;
+                    serde_json::to_vec(
+                        &self
+                            .db
+                            .prepare_cached("SELECT 1 FROM chapters WHERE bookUrl=? LIMIT 1")?
+                            .exists([url])?,
+                    )?
+                }
                 "chapterEdit" => {
                     let (url, index, key): (String, i32, String) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.chapter_edit(&url, index, &key)?)?

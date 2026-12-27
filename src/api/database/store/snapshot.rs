@@ -146,7 +146,12 @@ impl Store {
             return Err("请先把备份复制到应用目录".into());
         }
         let mut zip = ZipArchive::new(File::open(path)?)?;
-        let names: HashSet<String> = zip.file_names().map(str::to_owned).collect();
+        let mut names = HashSet::new();
+        for name in zip.file_names() {
+            if !names.insert(name?.into_owned()) {
+                return Err("备份文件名重复".into());
+            }
+        }
         let mut budget = LIMIT;
         let mut read = |name: &str| -> Result<Vec<u8>> {
             let file = zip.by_name(name)?;
@@ -383,6 +388,10 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     zip.finish()?;
     let load =
         |exclude: &[String]| Store::prepare_snapshot(root.clone(), file.to_str().unwrap(), exclude);
+    assert_eq!(
+        store.application("hasDirectory", br#"["https://s/b"]"#)?,
+        "[false,[]]"
+    );
     let skipped = store.restore_snapshot(load(&["books".into(), "settings".into()])?)?;
     assert!(!skipped.contains("ttsTimer"));
     let result: Value = serde_json::from_str(&store.restore_snapshot(load(&[])?)?)?;
