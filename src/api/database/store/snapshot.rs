@@ -32,6 +32,23 @@ const TABLES: &[&str] = &[
 const LIMIT: u64 = 128 << 20;
 type Rows = Vec<Vec<Value>>;
 
+// Only managed slots can be read from disk. Never use paths supplied by the manifest.
+fn reader_files(settings: &Value) -> Vec<(String, u64)> {
+    let style = &settings["readingStyle"];
+    let mut files = Vec::new();
+    if style["font"] == 3 {
+        files.push(("reader-font".into(), 32 << 20));
+    }
+    if let Some(styles) = style["styles"].as_array() {
+        for (index, paper) in styles.iter().take(16).enumerate() {
+            if paper["image"] == "custom" {
+                files.push((format!("paper-{index}"), 20 << 20));
+            }
+        }
+    }
+    files
+}
+
 fn field(row: &[Value], index: usize) -> Result<&str> {
     row.get(index)
         .and_then(Value::as_str)
@@ -158,6 +175,22 @@ impl Store {
                 archive.start_file(format!("{table}.json"), options)?;
                 archive.write_all(&bytes)?;
             }
+            if !legacy {
+                for (name, max) in reader_files(&settings) {
+                    let source = root.parent().ok_or("无效书库")?.join(&name);
+                    if !source.try_exists()? {
+                        continue;
+                    }
+                    if !source.symlink_metadata()?.is_file() {
+                        return Err("阅读资源路径无效".into());
+                    }
+                    archive.start_file(format!("reader/{name}"), options)?;
+                    let n = std::io::copy(&mut File::open(source)?.take(max + 1), &mut archive)?;
+                    if n == 0 || n > max {
+                        return Err("阅读资源大小无效".into());
+                    }
+                }
+            }
             for (id, path) in files {
                 let mut file = File::open(path)?;
                 archive.start_file(format!("books/{id}"), options.large_file(true))?;
@@ -228,6 +261,28 @@ impl Store {
         for (table, rows) in &mut data {
             if skip(table) || (table == "chapters" && skip("books")) {
                 rows.truncate(1);
+            }
+        }
+        if !skip("settings") {
+            let stage = fs::canonicalize(path)?;
+            let stage = stage.parent().ok_or("无效备份路径")?;
+            if stage.parent() != Some(root.canonicalize()?.as_path()) {
+                return Err("无效备份路径".into());
+            }
+            for (name, max) in reader_files(&metadata["settings"]) {
+                let entry = format!("reader/{name}");
+                if !names.contains(&entry) {
+                    continue;
+                }
+                let file = zip.by_name(&entry)?;
+                let size = file.size();
+                if size == 0 || size > max {
+                    return Err("阅读资源大小无效".into());
+                }
+                let mut output = File::create_new(stage.join(name))?;
+                if std::io::copy(&mut file.take(size + 1), &mut output)? != size {
+                    return Err("阅读资源不完整".into());
+                }
             }
         }
         let books = &data["books"];
@@ -498,5 +553,26 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
             })?,
         23
     );
+    Ok(())
+}
+
+#[test]
+fn snapshot_stages_only_selected_reader_assets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("library.db");
+    let store = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    for name in ["reader-font", "paper-0", "paper-1"] {
+        fs::write(dir.path().join(name), name)?;
+    }
+    let settings = serde_json::json!({"readingStyle":{"font":3,"styles":[{"image":"custom"},{"image":"../reader-font"}]}});
+    let result: Value = serde_json::from_str(&store.snapshot(settings, false)?()?)?;
+    let path = result[0].as_str().unwrap();
+    let stage = Path::new(path).parent().unwrap();
+    Store::prepare_snapshot(store.backup_root()?, path, &["settings".into()])?;
+    assert!(!stage.join("reader-font").exists());
+    Store::prepare_snapshot(store.backup_root()?, path, &[])?;
+    assert_eq!(fs::read(stage.join("reader-font"))?, b"reader-font");
+    assert_eq!(fs::read(stage.join("paper-0"))?, b"paper-0");
+    assert!(!stage.join("paper-1").exists());
     Ok(())
 }
