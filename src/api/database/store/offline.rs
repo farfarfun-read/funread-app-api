@@ -30,10 +30,42 @@ impl Store {
     }
 
     pub(super) fn edit_chapter(&self, input: &[u8]) -> Result<usize> {
-        let (url, index, key, old, text): (String, i32, String, Option<String>, Option<String>) =
-            serde_json::from_slice(input)?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Draft {
+            url: String,
+            index: i32,
+            key: String,
+            old: Option<String>,
+            text: Option<String>,
+            rename: Option<(String, String)>,
+        }
+        let Draft {
+            url,
+            index,
+            key,
+            old,
+            text,
+            rename,
+        } = serde_json::from_slice(input)?;
         if self.chapter_edit(&url, index, &key)? != old {
             return Err("章节修改已更新，请重新打开".into());
+        }
+        if let Some((before, after)) = rename {
+            if after.trim().is_empty() || after.len() > 4096 {
+                return Err("标题为空或过长".into());
+            }
+            if self.db.execute(
+                "UPDATE chapters SET title=? WHERE bookUrl=? AND [index]=? AND url=? AND title=?",
+                params![after, url, index, key, before],
+            )? != 1
+            {
+                return Err("章节标题已变更".into());
+            }
+            self.db.execute(
+                "UPDATE books SET durChapterTitle=? WHERE bookUrl=? AND durChapterIndex=?",
+                params![after, url, index],
+            )?;
         }
         let id = format!("edit:{}{}", prefix(&url), key);
         if let Some(text) = text {
@@ -191,11 +223,11 @@ fn deleting_one_book_keeps_prefixed_books_and_nonreader_cache() -> Result<()> {
             .application("cacheText", br#"["a%",0,"old","s",7,"wrong"]"#)
             .is_err()
     );
-    let edit = br#"["a%",0,"x",null,"new"]"#;
+    let edit = br#"["a%",0,"x",null,"new",["a","b"]]"#;
     store.application("editChapter", edit)?;
     assert!(store.application("editChapter", edit).is_err());
     assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("new"));
-    store.application("editChapter", br#"["a%",0,"x","new",null]"#)?;
+    store.application("editChapter", br#"["a%",0,"x","new",null,null]"#)?;
     assert_eq!(store.cached_text(urls[0], 0, "x")?.as_deref(), Some("snow"));
     store.application("clearText", br#"["a%"]"#)?;
     assert!(store.cached_text(urls[0], 0, "x")?.is_none());
