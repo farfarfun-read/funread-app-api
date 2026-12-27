@@ -170,7 +170,7 @@ impl Store {
         })
     }
 
-    fn open_snapshot(root: PathBuf, path: &str) -> Result<(ZipArchive<File>, HashSet<String>)> {
+    fn open_snapshot(root: &Path, path: &str) -> Result<(ZipArchive<File>, HashSet<String>)> {
         let path = fs::canonicalize(path)?;
         if path.parent().and_then(Path::parent) != Some(root.canonicalize()?.as_path()) {
             return Err("请先把备份复制到应用目录".into());
@@ -190,7 +190,7 @@ impl Store {
         path: &str,
         exclude: &[String],
     ) -> Result<Snapshot> {
-        let (mut zip, names) = Self::open_snapshot(root, path)?;
+        let (mut zip, names) = Self::open_snapshot(&root, path)?;
         let mut budget = LIMIT;
         let mut read = |name: &str| -> Result<Vec<u8>> {
             let file = zip.by_name(name)?;

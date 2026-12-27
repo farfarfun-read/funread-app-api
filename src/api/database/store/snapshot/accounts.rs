@@ -39,7 +39,7 @@ fn decrypt(field: &str, password: &str) -> Option<String> {
 
 impl Store {
     pub(crate) fn backup_accounts(root: PathBuf, file: &str, password: &str) -> Result<String> {
-        let (mut zip, names) = Self::open_snapshot(root, file)?;
+        let (mut zip, names) = Self::open_snapshot(&root, file)?;
         let mut read = |name: &str| -> Result<String> {
             let file = zip.by_name(name)?;
             let mut text = String::new();
@@ -138,4 +138,20 @@ fn android_v2_account_restore_checks_password_and_tag() -> Result<()> {
     assert!(decrypt(&format!("v2:{}", STANDARD.encode(payload)), "example").is_none());
     assert!(decrypt("v2:AA==", "example").is_none());
     Ok(())
+}
+
+#[test]
+fn legacy_account_field_uses_android_hex_key_and_padding() {
+    use aes_gcm::aes::cipher::BlockEncryptMut;
+    let hash = format!("{:x}", Md5::digest("示例".as_bytes()));
+    let mut buffer = [0; 32];
+    buffer[..4].copy_from_slice(b"demo");
+    let encrypted = ecb::Encryptor::<Aes128>::new_from_slice(&hash.as_bytes()[..16])
+        .unwrap()
+        .encrypt_padded_mut::<Pkcs7>(&mut buffer, 4)
+        .unwrap();
+    assert_eq!(
+        decrypt(&STANDARD.encode(encrypted), "示例").as_deref(),
+        Some("demo")
+    );
 }
