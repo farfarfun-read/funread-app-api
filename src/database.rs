@@ -208,9 +208,14 @@ pub(crate) fn library(input: &[u8]) -> String {
             let entries = crate::archive_reader::extract(std::path::Path::new(&url))?;
             return Ok(format!("[{},[]]", serde_json::to_string(&entries)?));
         }
-        if action == "importLocal" {
-            let (url, filename, time, pages): (String, String, i64, Option<usize>) =
-                serde_json::from_str(args.get())?;
+        if matches!(action, "importLocal" | "attachLocal") {
+            let (url, filename, time, pages, previous) = if action == "attachLocal" {
+                let (url, filename, time, pages, old) = serde_json::from_str(args.get())?;
+                (url, filename, time, pages, Some(old))
+            } else {
+                let (url, filename, time, pages) = serde_json::from_str(args.get())?;
+                (url, filename, time, pages, None)
+            };
             committed(id)?
                 .get(&id)
                 .ok_or("Closed database")?
@@ -219,7 +224,7 @@ pub(crate) fn library(input: &[u8]) -> String {
                 .get(&id)
                 .ok_or("书库已关闭")?
                 .toc_patterns()?;
-            let commit = Store::prepare_import(url, filename, time, &patterns, pages)?;
+            let commit = Store::prepare_import(url, filename, time, &patterns, pages, previous)?;
             return commit(committed(id)?.get_mut(&id).ok_or("Closed database")?);
         }
         if matches!(action, "backup" | "backupAndroid") {

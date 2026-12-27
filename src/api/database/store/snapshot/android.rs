@@ -80,7 +80,7 @@ pub(super) fn prepare(
         .as_array()
         .ok_or("缺少书库结构")?;
     let mut data = BTreeMap::new();
-    let mut skipped = 0;
+    let mut pending = 0;
     for &table in TABLES {
         let entity = entities
             .iter()
@@ -92,15 +92,23 @@ pub(super) fn prepare(
         // Android backups only include bookshelf metadata, never chapters or private book files.
         if table != "chapters" && !skip(table) && names.contains(&file) {
             let records: Vec<Value> = serde_json::from_slice(&read(&file)?)?;
-            for record in records {
+            for mut record in records {
                 if !record.is_object() {
                     return Err(format!("备份记录格式无效 {file}").into());
                 }
                 if table == "books"
                     && (record["origin"].is_null() || record["origin"] == "loc_book")
                 {
-                    skipped += 1;
-                    continue;
+                    if skip("local") {
+                        continue;
+                    }
+                    // Only retain identity and progress. A backup must never select a file to read.
+                    let id = serde_json::to_string(&(&record["name"], &record["author"]))?;
+                    record["bookUrl"] = Value::String(format!("pending-local:{id}"));
+                    record["origin"] = Value::from("loc_book");
+                    record["tocUrl"] = Value::from("");
+                    record["type"] = Value::from(264);
+                    pending += 1;
                 }
                 rows.push(
                     fields
@@ -120,7 +128,7 @@ pub(super) fn prepare(
     Ok(Snapshot {
         data,
         settings,
-        android_skipped: Some(skipped),
+        android_pending: Some(pending),
         local: Default::default(),
         edits: Default::default(),
     })

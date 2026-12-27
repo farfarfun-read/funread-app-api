@@ -55,7 +55,7 @@ pub(crate) struct Snapshot {
     data: BTreeMap<String, Rows>,
     local: HashMap<String, (TempDir, String)>,
     settings: Value,
-    android_skipped: Option<usize>,
+    android_pending: Option<usize>,
     edits: HashMap<String, HashMap<i32, String>>,
 }
 
@@ -102,7 +102,11 @@ impl Store {
             for (id, row) in books.iter().skip(1).enumerate() {
                 if field(row, origin)? == "loc_book" {
                     let path = field(row, url)?;
-                    self.managed(path)?;
+                    if path.starts_with("pending-local:") {
+                        continue;
+                    }
+                    self.managed(path)
+                        .map_err(|_| "请先打开原版书籍并重新关联本地文件")?;
                     file_type(path)?;
                     files.push((id, path.to_owned()));
                 }
@@ -219,7 +223,7 @@ impl Store {
             if field(row, origin)? != "loc_book" {
                 continue;
             }
-            if skip("local") {
+            if skip("local") || old.starts_with("pending-local:") {
                 continue;
             }
             let ext = file_type(old)?;
@@ -252,7 +256,7 @@ impl Store {
             None => HashMap::new(),
         };
         Ok(Snapshot {
-            android_skipped: None,
+            android_pending: None,
             edits,
             data,
             local,
@@ -371,8 +375,8 @@ impl Store {
             }
         }
         let mut summary = serde_json::json!({"books":accepted.len(),"settings":snapshot.settings});
-        if let Some(skipped) = snapshot.android_skipped {
-            summary["androidLocalSkipped"] = skipped.into();
+        if let Some(pending) = snapshot.android_pending {
+            summary["androidLocalPending"] = pending.into();
         }
         Ok(format!("[{},{}]", summary, std::str::from_utf8(&changed)?))
     }
@@ -395,7 +399,7 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
         ),
         (
             "bookshelf.json",
-            r#"[{"origin":"loc_book","bookUrl":"/other/private.txt"},{"origin":"https://s","bookUrl":"https://s/b","name":"山","durChapterIndex":4,"readConfig":{"useReplaceRule":false}}]"#,
+            r#"[{"origin":"loc_book","bookUrl":"/other/private.txt","name":"旧书","durChapterPos":30},{"origin":"https://s","bookUrl":"https://s/b","name":"山","durChapterIndex":4,"readConfig":{"useReplaceRule":false}}]"#,
         ),
         (
             "replaceRule.json",
@@ -421,11 +425,19 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     assert!(!skipped.contains("ttsTimer"));
     let result: Value = serde_json::from_str(&store.restore_snapshot(load(&[])?)?)?;
     assert_eq!(result[0]["settings"], serde_json::json!({"ttsTimer":12}));
-    assert_eq!(result[0]["androidLocalSkipped"], 1);
-    assert_eq!(result[0]["books"], 1);
+    assert_eq!(result[0]["androidLocalPending"], 1);
+    assert_eq!(result[0]["books"], 2);
+    assert!(
+        store
+            .db
+            .prepare(
+                "SELECT 1 FROM books WHERE bookUrl LIKE 'pending-local:%' AND durChapterPos=30"
+            )?
+            .exists([])?
+    );
     store.restore_snapshot(load(&[])?)?;
     let row = store.db.query_row(
-        "SELECT count(*),durChapterIndex,readConfig FROM books",
+        "SELECT count(*),durChapterIndex,readConfig FROM books WHERE origin!='loc_book'",
         [],
         |r| {
             Ok((

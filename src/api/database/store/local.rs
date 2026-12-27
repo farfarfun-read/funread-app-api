@@ -470,6 +470,7 @@ impl Store {
         now: i64,
         patterns: &[String],
         pages: Option<usize>,
+        previous: Option<[String; 3]>,
     ) -> Result<impl FnOnce(&mut Store) -> Result<String>> {
         let dir = Directory::read(Path::new(&url), &filename, patterns, pages)?;
         Ok(move |store: &mut Store| {
@@ -477,19 +478,69 @@ impl Store {
             store.begin()?;
             let write = || -> Result<()> {
                 let db = &store.db;
-                if db.query_row(
-                    &store.catalog.queries["Book.hasByNameAndAuthor"],
-                    (&dir.title, &dir.author),
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    return Err("书架中已有同名同作者书籍".into());
-                }
-                let order = store.top_book_order()?;
-                db.execute(
+                if let Some([old, name, author]) = &previous {
+                    let root = Path::new(db.path().ok_or("书库已关闭")?)
+                        .parent()
+                        .ok_or("无效书库")?
+                        .join("books");
+                    if Path::new(old).starts_with(root) || store.managed(old).is_ok() {
+                        return Err("不能替换已导入的本地文件".into());
+                    }
+                    let (saved,title):(usize,Option<String>) = db.query_row(
+                        "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=? AND origin='loc_book' AND name=? AND author=?",
+                        params![old,name,author], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                    let locate = |index: usize, title: Option<&str>| -> Result<usize> {
+                        if let Some(title) = title.filter(|v| !v.trim().is_empty())
+                            && let Some((i, _)) = dir
+                                .chapters
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, entry)| entry.title.trim() == title.trim())
+                                .min_by_key(|(i, _)| i.abs_diff(index))
+                        {
+                            return Ok(i);
+                        }
+                        if index < dir.chapters.len() {
+                            return Ok(index);
+                        }
+                        Err("所选文件缺少进度或书签对应的章节，已保留原书".into())
+                    };
+                    let position = locate(saved, title.as_deref())?;
+                    let mut marks=db.prepare("SELECT time,chapterIndex,chapterName FROM bookmarks WHERE bookName=? AND bookAuthor=?")?;
+                    let records = marks
+                        .query_map((name, author), |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, usize>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for (time, index, title) in records {
+                        let dest = locate(index, Some(&title))?;
+                        db.execute(
+                            "UPDATE bookmarks SET chapterIndex=?,chapterName=? WHERE time=?",
+                            params![dest, dir.chapters[dest].title, time],
+                        )?;
+                    }
+                    db.execute("DELETE FROM chapters WHERE bookUrl=?", [old])?;
+                    db.execute("UPDATE books SET bookUrl=?,originName=?,type=264,totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=? WHERE bookUrl=?",
+                        params![url,filename,dir.chapters.len(),position,dir.chapters[position].title,dir.chapters.last().map(|r|&r.title),now,old])?;
+                } else {
+                    if db.query_row(
+                        &store.catalog.queries["Book.hasByNameAndAuthor"],
+                        (&dir.title, &dir.author),
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Err("书架中已有同名同作者书籍".into());
+                    }
+                    let order = store.top_book_order()?;
+                    db.execute(
                     "INSERT INTO books(bookUrl,originName,name,author,intro,type,totalChapterNum,durChapterTitle,latestChapterTitle,
                      latestChapterTime,lastCheckTime,durChapterTime,canUpdate,[order]) VALUES(?1,?2,?3,?4,?5,264,?6,?7,?8,?9,?9,?9,0,?10)",
                     params![url,filename,dir.title,dir.author,dir.description,dir.chapters.len(),
                         dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
+                }
                 let mut insert = db.prepare_cached(
                     "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end)
                      VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8)")?;
@@ -614,7 +665,7 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
     let url = path.to_str().unwrap();
     let original = "第一章 山\n一段文字😀\r\n第二章 水\n完。";
     fs::write(&path, original)?;
-    let commit = Store::prepare_import(url.into(), "山水.txt".into(), 100, &[], None)?;
+    let commit = Store::prepare_import(url.into(), "山水.txt".into(), 100, &[], None, None)?;
     commit(&mut db)?;
     assert!(db.import_target(url).is_err());
     assert!(db.chapter_file(url.into(), 0, "stale").is_err());
@@ -625,6 +676,54 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
         let read = db.chapter_file(url.into(), index as i32, &format!("{url}#{index}"))?;
         assert_eq!(read()?.0, text);
     }
+    Ok(())
+}
+
+#[test]
+fn reconnect_legacy_document_preserves_progress_and_rolls_back_incomplete_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    store.db.execute_batch("INSERT INTO books(bookUrl,name,durChapterIndex,durChapterPos) VALUES('content://old','山水',1,3);
+        INSERT INTO bookmarks(time,bookName,bookAuthor,chapterIndex,chapterPos,chapterName,bookText,content)
+        VALUES(99,'山水','',0,1,'第二章 水','文','笔记');")?;
+    let dir = root.path().join("books/new");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("book.txt");
+    let url = file.to_str().unwrap();
+    let attach = || {
+        Store::prepare_import(
+            url.into(),
+            "山水.txt".into(),
+            100,
+            &[],
+            None,
+            Some(["content://old".into(), "山水".into(), "".into()]),
+        )
+    };
+    fs::write(&file, "第一章 山\n一段文字")?;
+    assert!(attach()?(&mut store).is_err());
+    fs::write(&file, "第一章 山\n一段文字\n第二章 水\n完。")?;
+    attach()?(&mut store)?;
+    assert!(attach()?(&mut store).is_err());
+    assert!(
+        store
+            .db
+            .prepare(
+                "SELECT 1 FROM books WHERE bookUrl=? AND durChapterIndex=1 AND durChapterPos=3"
+            )?
+            .exists([url])?
+    );
+    assert!(
+        store
+            .db
+            .prepare("SELECT 1 FROM bookmarks WHERE chapterIndex=1 AND content='笔记'")?
+            .exists([])?
+    );
     Ok(())
 }
 
