@@ -29,3 +29,8 @@ percent-encoding = "2.3.2"
 tempfile = "3.27"
 tokio = { version = "1.53", features = ["io-util", "fs", "time", "macros", "sync"] }
 tokio-stream = { version = "0.1.19", default-features = false }
+aes-gcm = "0.10.3"
+pbkdf2 = "0.12.2"
+sha2 = "0.10.9"
+ecb = "0.1.2"
+md-5 = "0.10.6"
