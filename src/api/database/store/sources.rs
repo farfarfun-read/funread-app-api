@@ -334,7 +334,8 @@ impl Store {
     }
 
     pub(super) fn rename_source_group(&self, input: &[u8]) -> Result<usize> {
-        let [table, old, new]: [&str; 3] = serde_json::from_slice(input)?;
+        let [table, old, new]: [String; 3] = serde_json::from_slice(input)?;
+        let (table, old) = (table.as_str(), old.as_str());
         let new = new.trim();
         if !matches!(table, "book_sources" | "rssSources" | "replace_rules")
             || (old.is_empty() && new.is_empty())
@@ -405,7 +406,12 @@ mod tests {
           {"bookSourceUrl":"c","bookSourceName":"C"}
         ]]);
         db.application("importSources", &serde_json::to_vec(&input)?)?;
-        for (before, after) in [("甲", "乙"), ("乙", ""), ("", "新组")] {
+        for (before, after) in [
+            ("甲", "乙"),
+            ("乙", ""),
+            ("", "含\"引号"),
+            ("含\"引号", "新组"),
+        ] {
             let payload = serde_json::to_vec(&["book_sources", before, after])?;
             db.application("renameSourceGroup", &payload)?;
         }
