@@ -82,6 +82,32 @@ fn text_path(path: &Path, href: &str) -> Result<std::path::PathBuf> {
     Ok(path.with_extension(format!("{}.utf8", codec.name())))
 }
 
+fn plain_ranges(file: &mut File, mut start: u64, end: u64) -> Result<Vec<(u64, u64)>> {
+    file.seek(SeekFrom::Start(start))?;
+    let rows = text_file::plain_chapters(&mut *file, start.try_into()?, end.try_into()?, |_| Some(0))
+        .ok_or("文本分章失败")?;
+    let mut ranges = Vec::with_capacity(rows.len());
+    for [_, _, _, limit, _] in rows {
+        let mut limit = limit as u64;
+        // A window may end inside a UTF-8 scalar on an unbroken line.
+        if limit < end {
+            file.seek(SeekFrom::Start(limit))?;
+            let mut byte = [0];
+            while file.read(&mut byte)? != 0 && byte[0] & 0xc0 == 0x80 {
+                limit += 1;
+            }
+        }
+        if start < limit {
+            ranges.push((start, limit));
+            start = limit;
+        }
+    }
+    if start != end {
+        return Err("分章内容不完整".into());
+    }
+    Ok(ranges)
+}
+
 impl Directory {
     fn title_from_name(&mut self, filename: &str) {
         let stem = filename.rsplit_once('.').map_or(filename, |(name, _)| name);
@@ -104,7 +130,7 @@ impl Directory {
     }
 
     fn text(path: &Path, patterns: &[String]) -> Result<Self> {
-        Self::decode_text(path, patterns, None, false)
+        Self::decode_text(path, patterns, None, false, true)
     }
 
     fn decode_text(
@@ -112,6 +138,7 @@ impl Directory {
         patterns: &[String],
         charset: Option<&str>,
         explicit: bool,
+        split: bool,
     ) -> Result<Self> {
         let mut file = BufReader::new(File::open(path)?);
         let mut prefix = Vec::new();
@@ -158,6 +185,7 @@ impl Directory {
             temp.reopen()?,
             patterns,
             if explicit { &mut range } else { &mut [] },
+            split,
         )?;
         dir.charset = Some(charset.unwrap_or(encoding.name()).to_owned());
         // Keep original TXT bytes for future charset changes, even after a failed transaction.
@@ -173,7 +201,12 @@ impl Directory {
         Ok(dir)
     }
 
-    fn text_chapters(mut file: File, patterns: &[String], previous: &mut [u64]) -> Result<Self> {
+    fn text_chapters(
+        mut file: File,
+        patterns: &[String],
+        previous: &mut [u64],
+        split: bool,
+    ) -> Result<Self> {
         static HEADING: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?i)^(?:序章|楔子|终章|尾声|番外|前言|后记|第\s{0,4}[0-9０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+\s{0,4}[卷章节回话部篇集]|chapter\s+\d+)"
@@ -283,32 +316,45 @@ impl Directory {
             headings[0].0 = 0;
             headings[0].2 = 0;
         }
-        let mut chapters = Vec::new();
-        if headings.is_empty() {
-            file.rewind()?;
-            let rows = text_file::plain_chapters(&mut file, 0, length.try_into()?, |s| {
-                Some(s.len() as i32)
-            })
-            .ok_or("文本分章失败")?;
-            let mut start = 0;
-            for [_, _, _, end, _] in rows {
-                let mut end = end as u64;
-                // An unbroken line can run beyond a window in the middle of a scalar.
-                if end < length {
-                    file.seek(SeekFrom::Start(end))?;
-                    while file.read(&mut bytes[..1])? != 0 && bytes[0] & 0xc0 == 0x80 {
-                        end += 1;
-                    }
-                }
-                if start >= end {
+        if split && length > 102_400 && !headings.is_empty() {
+            let mut expanded = Vec::new();
+            for (i, (start, title, first)) in headings.iter().enumerate() {
+                expanded.push(headings[i].clone());
+                let end = headings.get(i + 1).map_or(length, |h| h.0);
+                if end - start <= 102_400 {
                     continue;
                 }
+                // Keep the title's byte range so progress and bookmarks remain reversible.
+                file.seek(SeekFrom::Start(*start))?;
+                let mut prefix = vec![0; title.len()];
+                file.read_exact(&mut prefix)?;
+                let header = prefix == title.as_bytes();
+                let body = start + if header { title.len() as u64 } else { 0 };
+                let mut at = first + if header { title.encode_utf16().count() as u64 } else { 0 };
+                if !header {
+                    expanded.pop();
+                }
+                let ranges = plain_ranges(&mut file, body, end)?;
+                for (j, (pos, limit)) in ranges.into_iter().enumerate() {
+                    file.seek(SeekFrom::Start(pos))?;
+                    let mut part = String::new();
+                    Read::by_ref(&mut file)
+                        .take(limit - pos)
+                        .read_to_string(&mut part)?;
+                    expanded.push((pos, format!("{title}({})", j + 1), at));
+                    at += part.encode_utf16().count() as u64;
+                }
+            }
+            headings = expanded;
+        }
+        let mut chapters = Vec::new();
+        if headings.is_empty() {
+            for (start, end) in plain_ranges(&mut file, 0, length)? {
                 chapters.push(Entry {
                     title: format!("第{}章", chapters.len() + 1),
                     bytes: Some((start, end)),
                     ..Entry::default()
                 });
-                start = end;
             }
         } else {
             for (i, (start, title, first)) in headings.iter().enumerate() {
@@ -823,6 +869,13 @@ impl Store {
             return Err("请选择有效的 TXT 编码或目录规则".into());
         }
         let db = &self.db;
+        let split: bool = db.query_row(
+            "SELECT CASE WHEN json_valid(readConfig) THEN
+             coalesce(json_extract(readConfig,'$.splitLongChapter'),1) ELSE 1 END
+             FROM books WHERE bookUrl=?",
+            [&url],
+            |r| r.get(0),
+        )?;
         let (name, author, index, pos): (String, String, usize, u64) = db.query_row(
             "SELECT name,author,durChapterIndex,durChapterPos FROM books
              WHERE bookUrl=? AND origin='loc_book'",
@@ -869,7 +922,8 @@ impl Store {
             } else {
                 vec![rule.clone()]
             };
-            let dir = Directory::decode_text(path, &patterns, Some(&value), !rule.is_empty())?;
+            let dir =
+                Directory::decode_text(path, &patterns, Some(&value), !rule.is_empty(), split)?;
             let selected = dir.toc_rule.clone().unwrap_or(rule);
             (dir, selected)
         } else {
@@ -877,6 +931,7 @@ impl Store {
                 File::open(text_path(path, &href)?)?,
                 std::slice::from_ref(&value),
                 &mut offsets,
+                split,
             )?;
             for chapter in &mut dir.chapters {
                 chapter.href.clone_from(&href);
@@ -1199,5 +1254,39 @@ fn unbroken_utf8_lines_rejoin_at_scalar_boundaries() -> Result<()> {
         cursor = end;
     }
     assert_eq!(cursor as usize, text.len());
+    Ok(())
+}
+
+#[test]
+fn split_long_txt_round_trip_preserves_utf16_positions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("funread.db");
+    let mut store = Store::open(db.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    let dir = root.path().join("books/local");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("long.txt");
+    let url = path.to_str().unwrap();
+    let text = format!("第一章 山\n{}第二章 水\n尾声", "山😀水\n".repeat(11000));
+    fs::write(&path, &text)?;
+    Store::prepare_import(url.into(), "长篇.txt".into(), 100, &[], None, None)?(&mut store)?;
+    store.db.execute_batch(
+        "UPDATE books SET tocUrl='^第',durChapterIndex=1,durChapterPos=8;
+         INSERT INTO bookmarks SELECT 9,name,author,1,10,'山','水','笔记' FROM books;",
+    )?;
+    for split in [false, true] {
+        let key: String = store.db.query_row(
+            "SELECT url FROM chapters WHERE [index]=0",
+            [],
+            |r| r.get(0),
+        )?;
+        store.application("splitLongChapter", &serde_json::to_vec(&(url, key, split))?)?;
+        let saved: (usize, usize, usize, usize) = store.db.query_row(
+            "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(saved, if split { (1, 8, 1, 10) } else { (0, 13, 0, 15) });
+    }
+    assert_eq!(fs::read_to_string(path)?, text);
     Ok(())
 }

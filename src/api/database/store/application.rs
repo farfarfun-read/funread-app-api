@@ -146,6 +146,20 @@ impl Store {
             "reindexText" | "changeCharset" => {
                 self.reindex_text(input, action == "changeCharset")?
             }
+            "splitLongChapter" => {
+                let (url, key, split): (String, String, bool) = serde_json::from_slice(input)?;
+                let rule: String = self.db.query_row(
+                    "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
+                     json_object('splitLongChapter',json(?))) WHERE bookUrl=? AND origin='loc_book'
+                     RETURNING coalesce(tocUrl,'')",
+                    params![split.to_string(), url],
+                    |r| r.get(0),
+                )?;
+                if rule.is_empty() {
+                    return Err("请先选择 TXT 目录规则".into());
+                }
+                self.reindex_text(&serde_json::to_vec(&(url, key, rule))?, false)?
+            }
             "editChapter" => self.edit_chapter(input)?,
             "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" => {
                 let (url, origin, config, value): (String, String, Option<String>, Value) =
