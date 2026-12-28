@@ -116,8 +116,8 @@ fn export_text(id: i64, input: &str) -> Result<String> {
                 .cached_text(&task.url, index, &key)?
                 .ok_or("请先完成章节缓存")?
         };
-        let body = filter(body, Some(&title))?;
-        let title = filter(title, None)?;
+        let body = filter(body, Some(&title))?.0;
+        let title = filter(title, None)?.0;
         let body = if body
             .lines()
             .next()
@@ -185,7 +185,7 @@ pub(crate) fn library(input: &[u8]) -> String {
         if action == "previewReplacement" {
             return Ok(format!("[{},[]]", Store::preview_replacement(args.get())?));
         }
-        if action == "filteredText" {
+        if matches!(action, "filteredText" | "filteredChapter") {
             #[derive(serde::Deserialize)]
             struct Filter(
                 String,
@@ -200,9 +200,14 @@ pub(crate) fn library(input: &[u8]) -> String {
                 .get(&id)
                 .ok_or("书库已关闭")?
                 .text_filter(&url, &name, &origin)?;
+            if action == "filteredChapter" {
+                let [body]: [String; 1] = text.try_into().map_err(|_| "需要单章正文")?;
+                let result = filter(body, Some(&chapter))?;
+                return Ok(format!("[{},[]]", serde_json::to_string(&result)?));
+            }
             let values = text
                 .into_iter()
-                .map(|s| filter(s, (!title).then_some(chapter.as_str())))
+                .map(|s| Ok(filter(s, (!title).then_some(chapter.as_str()))?.0))
                 .collect::<Result<Vec<_>>>()?;
             return Ok(format!("[{},[]]", serde_json::to_string(&values)?));
         }

@@ -201,7 +201,7 @@ impl Store {
         url: &str,
         name: &str,
         origin: &str,
-    ) -> Result<impl Fn(String, Option<&str>) -> Result<String> + use<>> {
+    ) -> Result<impl Fn(String, Option<&str>) -> Result<(String, Vec<i64>)> + use<>> {
         let (replace, segment) = self.db.query_row(
             "SELECT CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.useReplaceRule') END,
              CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.reSegment') END
@@ -219,8 +219,9 @@ impl Store {
             if let Some(name) = chapter.filter(|_| segment == Some(true)) {
                 text = reflow(&text, name)?;
             }
+            let mut effective = Vec::new();
             if !enabled {
-                return Ok(text);
+                return Ok((text, effective));
             }
             for rule in &rules {
                 if if chapter.is_none() {
@@ -228,12 +229,16 @@ impl Store {
                 } else {
                     rule.scope_content
                 } {
-                    text = rule.apply(&text).map_err(|e| {
+                    let next = rule.apply(&text).map_err(|e| {
                         format!("替换规则「{}」执行失败，请修改或停用。{e}", rule.name)
                     })?;
+                    if next != text {
+                        effective.push(rule.id);
+                        text = next;
+                    }
                 }
             }
-            Ok(text)
+            Ok((text, effective))
         })
     }
 
@@ -396,6 +401,21 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn reports_only_rules_changing_the_text_in_application_order() -> Result<()> {
+        let db = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        db.db.execute_batch(
+            "INSERT INTO replace_rules(id,name,pattern,replacement,sortOrder,scopeContent,isEnabled)
+             VALUES (3,'same','a','b',1,1,1),(2,'same','b','b',2,1,1),(1,'same','b','c',3,1,1)",
+        )?;
+        let filter = db.text_filter("book", "test", "origin")?;
+        assert_eq!(
+            filter("a".into(), Some("chapter"))?,
+            ("c".into(), vec![3, 1])
+        );
+        Ok(())
+    }
 
     #[test]
     fn web_rules_replace_by_id_and_append_only_when_order_is_unset() -> Result<()> {
