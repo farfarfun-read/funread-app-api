@@ -385,6 +385,19 @@ pub(crate) fn library(input: &[u8]) -> String {
                 .ok_or("书库已关闭")?
                 .restore_snapshot(snapshot);
         }
+        if action == "epubPlan" {
+            let (scope, count, size): (String, i32, i32) = serde_json::from_str(args.get())?;
+            if scope.len() > 4096 || count > 1_000_000 {
+                return Err("章节范围过大".into());
+            }
+            let plan =
+                crate::api::epub::plan(&scope, count, size).ok_or("章节范围或分卷大小无效")?;
+            if !plan.reversed.is_empty() || plan.chapters.is_empty() {
+                return Err("请选择有效的正序章节范围".into());
+            }
+            let volumes: Vec<_> = plan.chapters.chunks(plan.size).collect();
+            return Ok(format!("[{},[]]", serde_json::to_string(&volumes)?));
+        }
         if action == "exportText" {
             let path = export_text(id, args.get())?;
             return Ok(format!("[{},[]]", serde_json::to_string(&path)?));
