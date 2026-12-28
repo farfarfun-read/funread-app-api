@@ -209,7 +209,7 @@ impl Store {
             "importSources" => self.import_sources(input)?,
             "onlineBook" | "switchOnline" | "autoRefresh" => self.online_book(action, input)?,
             "renameSourceGroup" => self.rename_source_group(input)?,
-            "groupSources" => {
+            "groupSources" | "addSourceGroups" | "removeSourceGroups" => {
                 let (books, rows, group): (bool, Vec<Value>, String) =
                     serde_json::from_slice(input)?;
                 let (sql, field) = if books {
@@ -223,12 +223,28 @@ impl Store {
                         "sourceGroup",
                     )
                 };
+                let names: Vec<_> = group.trim().encode_utf16().collect();
+                if action != "groupSources" && crate::api::sources::group_ranges(&names).is_empty() {
+                    return Err("请输入分组名称".into());
+                }
                 let mut update = self.db.prepare_cached(sql)?;
                 for (base, row) in rows.iter().zip(self.selected_sources(books, &rows)?) {
                     if base[field].as_str() != row.group.as_deref() {
                         return Err("来源分组已变更，请重新选择".into());
                     }
-                    update.execute((group.trim(), row.url))?;
+                    if action == "groupSources" {
+                        update.execute((group.trim(), row.url))?;
+                        continue;
+                    }
+                    let current: Vec<_> = row.group.as_deref().unwrap_or("").encode_utf16().collect();
+                    let next = if action == "addSourceGroups" {
+                        crate::api::sources::edit_groups(&current, &[], &names)
+                    } else {
+                        crate::api::sources::edit_groups(&current, &names, &[])
+                    };
+                    if next != current {
+                        update.execute((String::from_utf16(&next)?, row.url))?;
+                    }
                 }
                 rows.len()
             }
