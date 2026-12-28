@@ -54,7 +54,20 @@ globalThis.java = Object.freeze({
         if(reply==null) throw new Error('Waiting for response');
         return reply;
     },
-    ajaxAll(addresses) { return Array.from(addresses, address => java.ajax(address)); },
+    connect(address, headers) {
+        if (headers != null && headers !== '') throw new Error('Custom script headers unavailable');
+        const key=String(address);
+        const text=java.ajax(key);
+        if (!replyMeta || !Object.hasOwn(replyMeta,key)) throw new Error('Missing reply metadata');
+        const [url,code,message,type]=replyMeta[key];
+        return Object.freeze({
+            body:()=>text, url:()=>url, code:()=>code, message:()=>message,
+            isSuccessful:()=>code>=200 && code<300,
+            headers:()=>({get:name=>String(name).toLowerCase()==='content-type' ? type : null}),
+            toString:()=>text
+        });
+    },
+    ajaxAll(addresses) { return Array.from(addresses, address => java.connect(address)); },
     base64Encode(value, flags=2) { return encode64(String(value), flags|0); },
     base64Decode(value, flags=49) {
         if (typeof flags === 'string') return java.bytesToStr(java.base64DecodeToByteArray(value, 49), flags);
@@ -129,6 +142,7 @@ fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
         .ok_or(rquickjs::Error::Exception)?;
     for name in [
         "ruleValues",
+        "replyMeta",
         "result",
         "baseUrl",
         "key",
@@ -337,6 +351,16 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
             false
         ),
         "[[null,null,null]]"
+    );
+    let connected = serde_json::json!({
+        "variables":{"replyMeta":{"/chapter":["https://example.invalid/chapter",200,"OK","text/plain"]}},
+        "page":1,"library":"","url":false,
+        "script":"const r=java.ajaxAll(['/chapter'])[0]; [r.body(),r.code(),r.isSuccessful(),r.headers().get('Cookie')]",
+        "replies":{"/chapter":"一"}
+    });
+    assert_eq!(
+        execute(&serde_json::to_vec(&connected).unwrap()),
+        r#"[["一",200,true,null]]"#
     );
     let request = serde_json::json!({"variables":{},"page":1,"library":"","url":false,
         "script":"java.ajax('/chapter')","replies":{"/chapter":"一"}});
