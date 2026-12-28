@@ -26,6 +26,51 @@ struct Directory {
     chapters: Vec<Entry>,
 }
 
+fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Option<usize>> {
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let mut sample = Vec::new();
+    Read::by_ref(file).take(512_000).read_to_end(&mut sample)?;
+    file.rewind()?;
+    let mut scores = vec![(0, 0, 0); rules.len()];
+    let mut pos = 0;
+    for bytes in sample.split_inclusive(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(bytes) else {
+            break; // The sample may stop inside the final UTF-8 character.
+        };
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if raw.len() <= 512 && !raw.trim().is_empty() && raw.trim().chars().count() <= 100 {
+            let input = if pos == 0 {
+                raw.to_owned()
+            } else {
+                format!("\n{raw}")
+            };
+            for (rule, (score, last, matches)) in rules.iter().zip(&mut scores) {
+                if let Ok(Some(m)) = rule.find_from_pos(&input, usize::from(pos != 0)) {
+                    let base = pos - i32::from(pos != 0);
+                    let start = base + input[..m.start()].encode_utf16().count() as i32;
+                    let end = start + m.as_str().encode_utf16().count() as i32;
+                    if let Some([hits, next]) = text_file::rule_hits(&[start, end], *last) {
+                        *score += hits;
+                        *last = next;
+                        *matches += 1;
+                    }
+                }
+            }
+        }
+        pos += line.encode_utf16().count() as i32;
+    }
+    // Keep the existing fallback for isolated headings in short documents.
+    Ok(scores
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, (_, _, count))| *count >= 2)
+        .max_by_key(|(_, (score, _, _))| score)
+        .map(|(index, _)| index))
+}
+
 impl Directory {
     fn title_from_name(&mut self, filename: &str) {
         let stem = filename.rsplit_once('.').map_or(filename, |(name, _)| name);
@@ -57,7 +102,7 @@ impl Directory {
             .iter()
             .filter(|p| !p.is_empty())
             .map(|p| {
-                fancy_regex::RegexBuilder::new(p)
+                fancy_regex::RegexBuilder::new(&format!("(?m){p}"))
                     .backtrack_limit(100_000)
                     .delegate_size_limit(2 << 20)
                     .build()
@@ -94,6 +139,7 @@ impl Directory {
         temp.as_file().sync_all()?;
         let mut file = temp.reopen()?;
         let length = file.metadata()?.len();
+        let selected = select_text_rule(&mut file, &custom)?;
         let mut headings = Vec::new();
         let mut units = 0_u64;
         let mut line_start = 0;
@@ -120,10 +166,18 @@ impl Directory {
                         let raw = std::str::from_utf8(&title)?;
                         let text = raw.trim();
                         if !text.is_empty() {
-                            if text.chars().count() <= 100
-                                && (HEADING.is_match(text)
-                                    || custom.iter().any(|r| r.is_match(raw).unwrap_or(false)))
-                            {
+                            let heading = text.chars().count() <= 100
+                                && match selected {
+                                    Some(i) if line_start > 0 => custom[i]
+                                        .find_from_pos(&format!("\n{}", raw.trim_end_matches('\r')), 1)
+                                        .is_ok_and(|m| m.is_some()),
+                                    Some(i) => custom[i].is_match(raw.trim_end_matches('\r'))?,
+                                    None => {
+                                        HEADING.is_match(text)
+                                            || custom.iter().any(|r| r.is_match(raw).unwrap_or(false))
+                                    }
+                                };
+                            if heading {
                                 let from = offset - title.len() as u64 - u64::from(byte == b'\n');
                                 if headings.is_empty() && !beginning && from > 0 {
                                     headings.push((0, "前言".to_owned(), 0));
@@ -423,6 +477,19 @@ fn image_extension(name: &str) -> bool {
         extension(Path::new(name)).as_str(),
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "svgz" | "avif"
     )
+}
+
+#[test]
+fn short_text_prefers_first_tied_rule_and_keeps_preface() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("book.txt");
+    fs::write(&path, "第一章 山中来信\n清晨\n第二章 渡口\n河边\n第三章 归来\n家")?;
+    let rules = [r"(?<=\s)第.章.*$".into(), r"^第.章.*$".into()];
+    let book = Directory::text(&path, &rules)?;
+    let titles: Vec<_> = book.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles, ["前言", "第二章 渡口", "第三章 归来"]);
+    assert_eq!(book.chapters[0].bytes, Some((0, "第一章 山中来信\n清晨\n".len() as u64)));
+    Ok(())
 }
 
 #[test]
