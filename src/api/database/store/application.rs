@@ -62,6 +62,9 @@ impl Store {
                 "fileOwner" => self.file_owner(input)?,
                 "pendingProgress" => self.pending_progress(input)?,
                 "replacements" => self.all_replacements()?,
+                "sourceGroups" => {
+                    serde_json::to_vec(&self.source_groups(serde_json::from_slice(input)?)?)?
+                }
                 "searchSources" => self.search_sources(serde_json::from_slice(input)?)?,
                 "cachedMedia" => self.media_list(input)?,
                 "liveMedia" => self.live_media()?,
@@ -189,6 +192,7 @@ impl Store {
             }
             "importSources" => self.import_sources(input)?,
             "onlineBook" | "switchOnline" | "autoRefresh" => self.online_book(action, input)?,
+            "renameSourceGroup" => self.rename_source_group(input)?,
             "groupSources" => {
                 let (books, rows, group): (bool, Vec<Value>, String) =
                     serde_json::from_slice(input)?;

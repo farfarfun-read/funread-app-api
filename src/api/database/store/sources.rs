@@ -333,6 +333,38 @@ impl Store {
         Ok((stmt, text))
     }
 
+    pub(super) fn rename_source_group(&self, input: &[u8]) -> Result<usize> {
+        let [table, old, new]: [&str; 3] = serde_json::from_slice(input)?;
+        let new = new.trim();
+        if !matches!(table, "book_sources" | "rssSources" | "replace_rules")
+            || (old.is_empty() && new.is_empty())
+            || [old, new]
+                .iter()
+                .any(|s| s.contains([',', ';', '，', '；']))
+        {
+            return Err("无效分组".into());
+        }
+        let mut changes = serde_json::Map::new();
+        if old.is_empty() {
+            changes.insert(String::new(), new.into());
+        } else {
+            let sql = &self.catalog.queries[&format!("{table}.groupCandidates")];
+            let mut stmt = self.db.prepare_cached(sql)?;
+            let remove: Vec<_> = old.encode_utf16().collect();
+            let add: Vec<_> = new.encode_utf16().collect();
+            for row in stmt.query_map([old], |r| r.get::<_, String>(0))? {
+                let group = row?;
+                let current: Vec<_> = group.encode_utf16().collect();
+                let next = crate::api::sources::edit_groups(&current, &remove, &add);
+                if next != current {
+                    changes.insert(group, String::from_utf16(&next)?.into());
+                }
+            }
+        }
+        let sql = &self.catalog.queries[&format!("{table}.renameGroups")];
+        Ok(self.db.execute(sql, [Value::Object(changes).to_string()])?)
+    }
+
     pub(super) fn source_groups(&self, page: &str) -> Result<Vec<String>> {
         let key = match page {
             "explore" => "BookSource.flowExploreGroupsUnProcessed",
@@ -363,6 +395,32 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_group_edits_preserve_other_tokens_and_only_fill_empty_groups() -> Result<()> {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        let input = json!([false,false,1,[
+          {"bookSourceUrl":"a","bookSourceName":"A","bookSourceGroup":"甲，乙"},
+          {"bookSourceUrl":"b","bookSourceName":"B","bookSourceGroup":"甲方"},
+          {"bookSourceUrl":"c","bookSourceName":"C"}
+        ]]);
+        db.application("importSources", &serde_json::to_vec(&input)?)?;
+        for (before, after) in [("甲", "乙"), ("乙", ""), ("", "新组")] {
+            let payload = serde_json::to_vec(&["book_sources", before, after])?;
+            db.application("renameSourceGroup", &payload)?;
+        }
+        let groups: String = db.db.query_row(
+            "SELECT group_concat(bookSourceGroup ORDER BY bookSourceUrl) FROM book_sources",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(groups, "新组,甲方,新组");
+        assert!(
+            db.application("renameSourceGroup", br#"["books","","all"]"#)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn history_counts_wrap_and_preview_books_are_excluded_from_search_marks() -> Result<()> {
