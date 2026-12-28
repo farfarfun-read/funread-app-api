@@ -38,6 +38,8 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
                     "doubleHorizontalPage"
                         | "themeMode"
                         | "language"
+                        | "screenOrientation"
+                        | "keep_light"
                         | "defaultHomePage"
                         | "progressBarBehavior"
                         | "prevKeyCodes"
