@@ -451,6 +451,7 @@ impl Directory {
             author,
             description: string(&meta["description"]),
             chapters: Vec::new(),
+            charset: None,
         }
     }
 }
@@ -768,7 +769,10 @@ impl Store {
                         dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
                 }
                 if let Some(charset) = dir.charset {
-                    db.execute("UPDATE books SET charset=? WHERE bookUrl=?", (charset, &url))?;
+                    db.execute(
+                        "UPDATE books SET charset=? WHERE bookUrl=?",
+                        (charset, &url),
+                    )?;
                 }
                 store.insert_entries(&url, &dir.chapters, false)
             };
@@ -839,7 +843,9 @@ impl Store {
             }
             if row.get::<_, String>("url")? == key {
                 current = true;
-                href = row.get::<_, Option<String>>("resourceUrl")?.unwrap_or_default();
+                href = row
+                    .get::<_, Option<String>>("resourceUrl")?
+                    .unwrap_or_default();
             }
             offsets.push(row.get("end")?);
         }
@@ -1081,14 +1087,12 @@ fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> 
     Store::prepare_import(url.into(), "雨.txt".into(), 1, &[], None, None)?(&mut store)?;
     let args = serde_json::to_vec(&(url, format!("{url}#0"), "GBK"))?;
     store.application("changeCharset", &args)?;
-    let key: String = store.db.query_row(
-        "SELECT url FROM chapters WHERE [index]=0",
-        [],
-        |r| r.get(0),
-    )?;
+    let key: String = store
+        .db
+        .query_row("SELECT url FROM chapters WHERE [index]=0", [], |r| r.get(0))?;
     let bad = serde_json::to_vec(&(url, &key, "UTF-8"))?;
     assert!(store.application("changeCharset", &bad).is_err());
-    assert_eq!(fs::read(path)?, bytes.as_ref());
+    assert_eq!(fs::read(&path)?, bytes.as_ref());
     let read = store.chapter_file(url.into(), 0, &key)?;
     assert_eq!(read()?.0, "第一章 雨\n清晨的小路。\n");
     Ok(())

@@ -143,7 +143,9 @@ impl Store {
     fn change(&self, action: &str, input: &[u8]) -> Result<Vec<u8>> {
         let queries = &self.catalog.queries;
         let count = match action {
-            "reindexText" | "changeCharset" => self.reindex_text(input, action == "changeCharset")?,
+            "reindexText" | "changeCharset" => {
+                self.reindex_text(input, action == "changeCharset")?
+            }
             "editChapter" => self.edit_chapter(input)?,
             "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" => {
                 let (url, origin, config, value): (String, String, Option<String>, Value) =
