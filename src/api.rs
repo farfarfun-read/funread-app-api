@@ -58,6 +58,18 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
             serde_json::to_string(&pages::measured_pages(height, &lines)?)
         }
         24 => return feeds::parse(bytes),
+        40 => {
+            let [chapter, total, page, count]: [i32; 4] = serde_json::from_slice(bytes).ok()?;
+            if !(0..total).contains(&chapter) || !(0..count).contains(&page) {
+                return None;
+            }
+            let ratio = progress::reading_ratio(chapter, total, page, count);
+            let percent = format!("{:.1}%", ratio * 100.0);
+            let label = progress::reading_label(chapter, total, page, count, &percent);
+            let [chapters, pages, combined] =
+                progress::page_tips(chapter, total, page, count, true, label);
+            serde_json::to_string(&(chapters, pages, label, combined))
+        }
         39 => return source_policy::decide(bytes),
         38 => {
             let (text, mode): (String, i32) = serde_json::from_slice(bytes).ok()?;
@@ -170,4 +182,17 @@ mod tests {
         assert_eq!(root(" ", ""), "https://dav.jianguoyun.com/dav/");
         assert_eq!(root(" https://a ", " /雪/ "), "https://a//雪//");
     }
+}
+
+#[test]
+fn page_progress_reserves_full_percentage_for_last_page() {
+    assert_eq!(
+        json(40, b"[0,1,9998,10000]").unwrap(),
+        r#"["1/1","9999/10000","99.9%","9999/10000  99.9%"]"#
+    );
+    assert_eq!(
+        json(40, b"[3,4,1,2]").unwrap(),
+        r#"["4/4","2/2","100.0%","2/2  100.0%"]"#
+    );
+    assert!(json(40, b"[0,1,0,0]").is_none());
 }
