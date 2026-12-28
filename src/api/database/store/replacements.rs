@@ -195,13 +195,15 @@ fn reflow_joins_broken_lines_without_losing_supplementary_characters() -> Result
     Ok(())
 }
 
+type FilteredText = (String, Vec<i64>);
+
 impl Store {
     pub(crate) fn text_filter(
         &self,
         url: &str,
         name: &str,
         origin: &str,
-    ) -> Result<impl Fn(String, Option<&str>) -> Result<(String, Vec<i64>)> + use<>> {
+    ) -> Result<impl Fn(String, Option<&str>) -> Result<FilteredText> + use<>> {
         let (replace, segment) = self.db.query_row(
             "SELECT CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.useReplaceRule') END,
              CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.reSegment') END
