@@ -123,13 +123,20 @@ impl Store {
         let queries = &self.catalog.queries;
         let count = match action {
             "editChapter" => self.edit_chapter(input)?,
-            "bookReplace" => {
-                let (url, origin, config, enabled): (String, String, Option<String>, bool) =
+            "bookReplace" | "bookAnimation" => {
+                let (url, origin, config, value): (String, String, Option<String>, Value) =
                     serde_json::from_slice(input)?;
+                let field = match action {
+                    "bookReplace" if value.is_boolean() => "useReplaceRule",
+                    "bookAnimation" if value.is_null() || matches!(value.as_i64(), Some(0..=4)) => {
+                        "pageAnim"
+                    }
+                    _ => return Err("阅读选项无效".into()),
+                };
                 let count = self.db.execute(
                     "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
-                     json_object('useReplaceRule',json(?))) WHERE bookUrl=? AND origin=? AND readConfig IS ?",
-                    params![enabled.to_string(), url, origin, config],
+                     json_object(?,json(?))) WHERE bookUrl=? AND origin=? AND readConfig IS ?",
+                    params![field, value.to_string(), url, origin, config],
                 )?;
                 if count != 1 {
                     return Err("书籍设置已变更".into());
@@ -558,5 +565,35 @@ fn flutter_actions_commit_changes_and_reject_unscoped_deletes() -> Result<()> {
     assert_eq!(db.records("", 0)?.total, 0);
     assert!(db.application("write", b"[]").is_err());
     assert_eq!(apply(&mut db, "groups", b"[]")?[0][0][0], "groupId");
+    Ok(())
+}
+
+#[test]
+fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    db.db.execute(
+        "INSERT INTO books(bookUrl,origin,readConfig) VALUES ('a','b','{}')",
+        [],
+    )?;
+    let update = br#"["a","b","{}",3]"#;
+    assert!(
+        db.application("bookAnimation", br#"["a","b","{}",5]"#)
+            .is_err()
+    );
+    db.application("bookAnimation", update)?;
+    assert!(db.application("bookAnimation", update).is_err());
+    let mut config = serde_json::json!({"pageAnim":3});
+    for (key, value) in [
+        ("bookReplace", Value::Bool(false)),
+        ("bookAnimation", Value::Null),
+    ] {
+        let input = serde_json::to_vec(&("a", "b", config.to_string(), value))?;
+        db.application(key, &input)?;
+        let saved: String = db
+            .db
+            .query_row("SELECT readConfig FROM books", [], |r| r.get(0))?;
+        config = serde_json::from_str(&saved)?;
+    }
+    assert_eq!(config, serde_json::json!({"useReplaceRule":false}));
     Ok(())
 }
