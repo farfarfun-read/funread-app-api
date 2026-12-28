@@ -293,3 +293,74 @@ fn a_linked_destination_cannot_redirect_a_style_import() -> io::Result<()> {
     );
     Ok(())
 }
+
+// Never unpack a shared layout to disk. Only return explicitly referenced assets.
+pub(super) fn reader_package(encoded: &str) -> Option<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Cursor, Read};
+    if encoded.len() > 48 << 20 {
+        return None;
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(STANDARD.decode(encoded).ok()?)).ok()?;
+    if archive.len() > 64 {
+        return None;
+    }
+    let mut remaining = 32 << 20;
+    let mut read = |name: &str, limit: u64| {
+        let file = archive.by_name(name).ok()?;
+        let size = file.size();
+        if !file.is_file() || size == 0 || size > limit || size > remaining {
+            return None;
+        }
+        let mut data = Vec::new();
+        file.take(size + 1).read_to_end(&mut data).ok()?;
+        remaining -= size;
+        (data.len() as u64 == size).then_some(data)
+    };
+    let config: Value = serde_json::from_slice(&read("readConfig.json", 256 << 10)?).ok()?;
+    let name = config.get("name")?.as_str()?.trim();
+    if name.is_empty() || name.len() > 256 {
+        return None;
+    }
+    let mut assets = Map::new();
+    for (field, kind) in [
+        ("textFont", ""),
+        ("bgStr", "bgType"),
+        ("bgStrNight", "bgTypeNight"),
+    ] {
+        if !kind.is_empty() && config[kind] != 2 {
+            continue;
+        }
+        let Some(path) = config[field].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let leaf = path.rsplit('/').next()?;
+        if leaf.is_empty() || path.contains(['\\', '\0']) || path.split('/').any(|s| s == "..") {
+            return None;
+        }
+        assets.insert(field.into(), STANDARD.encode(read(leaf, 32 << 20)?).into());
+    }
+    Some(serde_json::json!({"config":config,"assets":assets}))
+}
+
+#[test]
+fn reader_package_only_reads_named_bounded_entries() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Cursor, Write};
+    let archive = |path| {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("readConfig.json", options).unwrap();
+        let config = serde_json::json!({"name":"夜","bgType":2,"bgStr":path});
+        zip.write_all(config.to_string().as_bytes()).unwrap();
+        zip.start_file("paper.png", options).unwrap();
+        zip.write_all(b"abc").unwrap();
+        STANDARD.encode(zip.finish().unwrap().into_inner())
+    };
+    assert_eq!(
+        reader_package(&archive("/old/paper.png")).unwrap()["assets"]["bgStr"],
+        "YWJj"
+    );
+    assert!(reader_package(&archive("../paper.png")).is_none());
+    assert!(reader_package(&archive("missing.png")).is_none());
+}

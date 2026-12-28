@@ -58,6 +58,14 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
             serde_json::to_string(&pages::measured_pages(height, &lines)?)
         }
         24 => return feeds::parse(bytes),
+        41 => {
+            let [path, host]: [String; 2] = serde_json::from_slice(bytes).ok()?;
+            serde_json::to_string(imports::route(path.as_bytes(), host.as_bytes()))
+        }
+        42 => {
+            let data: &str = serde_json::from_slice(bytes).ok()?;
+            serde_json::to_string(&theme::reader_package(data)?)
+        }
         40 => {
             let [chapter, total, page, count]: [i32; 4] = serde_json::from_slice(bytes).ok()?;
             if !(0..total).contains(&chapter) || !(0..count).contains(&page) {
