@@ -2,6 +2,24 @@ use super::{Result, Store};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
+fn speech_choice(s: &str) -> bool {
+    if s.len() > 2048 {
+        return false;
+    }
+    if s.parse::<i64>().is_ok() {
+        return true;
+    }
+    let Ok(item) = serde_json::from_str::<Value>(s) else {
+        return false;
+    };
+    item["value"].as_str().is_some_and(|name| {
+        name.len() <= 255
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
+    })
+}
+
 impl Store {
     pub(crate) fn application(&mut self, action: &str, input: &[u8]) -> Result<String> {
         let lookup = match action {
@@ -123,10 +141,15 @@ impl Store {
         let queries = &self.catalog.queries;
         let count = match action {
             "editChapter" => self.edit_chapter(input)?,
-            "bookReplace" | "bookAnimation" => {
+            "bookReplace" | "bookAnimation" | "bookSpeech" => {
                 let (url, origin, config, value): (String, String, Option<String>, Value) =
                     serde_json::from_slice(input)?;
                 let field = match action {
+                    "bookSpeech"
+                        if value.is_null() || value.as_str().is_some_and(speech_choice) =>
+                    {
+                        "ttsEngine"
+                    }
                     "bookReplace" if value.is_boolean() => "useReplaceRule",
                     "bookAnimation" if value.is_null() || matches!(value.as_i64(), Some(0..=4)) => {
                         "pageAnim"
@@ -575,6 +598,10 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
         "INSERT INTO books(bookUrl,origin,readConfig) VALUES ('a','b','{}')",
         [],
     )?;
+    assert!(
+        db.application("bookSpeech", br#"["a","b","{}","https://example.invalid"]"#)
+            .is_err()
+    );
     let update = br#"["a","b","{}",3]"#;
     assert!(
         db.application("bookAnimation", br#"["a","b","{}",5]"#)
