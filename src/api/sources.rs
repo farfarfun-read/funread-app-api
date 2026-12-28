@@ -243,6 +243,49 @@ pub fn candidate_order(values: &[i32], details: bool) -> Option<Vec<i32>> {
     Some(indices)
 }
 
+fn registered_domain(host: &str) -> &str {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    psl::domain_str(host).unwrap_or(host)
+}
+
+pub(super) fn management_order(input: &[u8]) -> Option<String> {
+    let (mode, asc, values, mut labels): (i32, bool, Vec<i64>, Vec<String>) =
+        serde_json::from_slice(input).ok()?;
+    let mut keys = Vec::new();
+    for label in &mut labels {
+        let mut key = Vec::new();
+        if matches!(mode, 1 | 5) {
+            crate::database::CHINESE
+                .write_sort_key_to(label, &mut key)
+                .ok()?;
+        } else {
+            if mode == 7 {
+                *label = registered_domain(label).to_owned();
+            }
+            key.extend(label.encode_utf16().flat_map(u16::to_be_bytes));
+        }
+        keys.push(key);
+    }
+    let indices = order(mode, asc, &values, &keys)?;
+    if mode != 7 {
+        labels.clear();
+    }
+    serde_json::to_string(&(indices, labels)).ok()
+}
+
+#[test]
+fn source_names_and_domains_match_chinese_management() {
+    assert_eq!(registered_domain("www.a.com.cn"), "a.com.cn");
+    assert_eq!(registered_domain("m.reader.github.io"), "reader.github.io");
+    assert_eq!(registered_domain("192.0.2.1"), "192.0.2.1");
+    assert_eq!(registered_domain("::1"), "::1");
+    assert_eq!(registered_domain("#"), "#");
+    let input = r#"[5,false,[1,1,0],["中","阿","风"]]"#;
+    assert_eq!(management_order(input.as_bytes()).unwrap(), "[[2,1,0],[]]");
+}
+
 // BookSourceSort ordinals. The domain grouping is independent of the selected sort.
 pub fn order(mode: i32, asc: bool, values: &[i64], keys: &[Vec<u8>]) -> Option<Vec<i32>> {
     let n = values.len();

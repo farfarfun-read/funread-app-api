@@ -11,7 +11,7 @@ use std::{
 
 static STORES: LazyLock<Mutex<HashMap<i64, Store>>> = LazyLock::new(Mutex::default);
 static COMMITTED: Condvar = Condvar::new();
-static CHINESE: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
+pub(crate) static CHINESE: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
     Collator::try_new(icu_locale::locale!("zh").into(), Default::default())
         .expect("compiled Chinese collation data")
 });
