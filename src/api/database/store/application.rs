@@ -224,7 +224,8 @@ impl Store {
                     )
                 };
                 let names: Vec<_> = group.trim().encode_utf16().collect();
-                if action != "groupSources" && crate::api::sources::group_ranges(&names).is_empty() {
+                if action != "groupSources" && crate::api::sources::group_ranges(&names).is_empty()
+                {
                     return Err("请输入分组名称".into());
                 }
                 let mut update = self.db.prepare_cached(sql)?;
@@ -236,7 +237,8 @@ impl Store {
                         update.execute((group.trim(), row.url))?;
                         continue;
                     }
-                    let current: Vec<_> = row.group.as_deref().unwrap_or("").encode_utf16().collect();
+                    let current: Vec<_> =
+                        row.group.as_deref().unwrap_or("").encode_utf16().collect();
                     let next = if action == "addSourceGroups" {
                         crate::api::sources::edit_groups(&current, &[], &names)
                     } else {
