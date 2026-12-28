@@ -316,13 +316,42 @@ impl Store {
                 }
                 count
             }
-            "importRules" => {
-                let (kind, rows, time): (String, Vec<Value>, i64) = serde_json::from_slice(input)?;
+            "importRules" | "reviewRules" => {
+                let (kind, rows, time): (String, Vec<(Value, Value)>, i64) =
+                    if action == "reviewRules" {
+                        serde_json::from_slice(input)?
+                    } else {
+                        let (kind, rows, time): (String, Vec<Value>, i64) =
+                            serde_json::from_slice(input)?;
+                        (
+                            kind,
+                            rows.into_iter().map(|row| (Value::Null, row)).collect(),
+                            time,
+                        )
+                    };
                 if rows.is_empty() || rows.len() > 5000 {
                     return Err("单次导入限 1–5000 项".into());
                 }
-                for (index, mut row) in rows.iter().cloned().enumerate() {
-                    let id = time.checked_add(index as i64).ok_or("无效的规则编号")?;
+                let mut seen = std::collections::HashSet::new();
+                for (index, (base, mut row)) in rows.iter().cloned().enumerate() {
+                    let generated = time.checked_add(index as i64).ok_or("无效的规则编号")?;
+                    let id = if action == "reviewRules" && kind != "dictRule" {
+                        match &row["id"] {
+                            Value::Null => generated,
+                            Value::String(s) => s.parse::<i64>()?,
+                            value => value.as_i64().ok_or("无效的规则编号")?,
+                        }
+                    } else {
+                        generated
+                    };
+                    let key = if kind == "dictRule" {
+                        row["name"].as_str().ok_or("缺少词典名称")?.to_owned()
+                    } else {
+                        id.to_string()
+                    };
+                    if !seen.insert(key.clone()) {
+                        return Err("所选规则有重复编号或名称".into());
+                    }
                     if !row.is_object() {
                         return Err("无效的规则内容".into());
                     }
@@ -331,20 +360,34 @@ impl Store {
                         "replaceRule" => {
                             self.change_replacements(
                                 "saveReplacement",
-                                &serde_json::to_vec(&(Value::Null, row))?,
+                                &serde_json::to_vec(&(base, row))?,
                             )?;
                         }
                         "txtRule" | "dictRule" => {
                             let toc = kind == "txtRule";
+                            let original = if base.is_null() {
+                                Value::Null
+                            } else {
+                                let current: Vec<Value> =
+                                    serde_json::from_str(&self.rule_list(toc, Some(&key))?)?;
+                                if current.as_slice() != [base] {
+                                    return Err("规则已变更，请重新打开".into());
+                                }
+                                if toc {
+                                    Value::from(id)
+                                } else {
+                                    Value::from(key)
+                                }
+                            };
                             self.rules(
                                 if toc { "saveToc" } else { "saveDict" },
-                                &serde_json::to_vec(&(Value::Null, &row))?,
+                                &serde_json::to_vec(&(&original, &row))?,
                             )?;
-                            if toc && row["enable"] == false {
+                            if toc && original.is_null() && row["enable"] == false {
                                 self.db
                                     .execute(&queries["TxtTocRule.enable"], (false, id))?;
                             }
-                            if !toc && row["enabled"] == false {
+                            if !toc && original.is_null() && row["enabled"] == false {
                                 self.db.execute(
                                     &queries["DictRule.enable"],
                                     (false, row["name"].as_str()),
@@ -365,8 +408,34 @@ impl Store {
                                 Value::String(s) => Some(s.clone()),
                                 other => Some(other.to_string()),
                             };
-                            self.db.execute("INSERT INTO httpTTS(id,name,url,contentType,concurrentRate,loginUrl,loginUi,header,jsLib,enabledCookieJar,loginCheckJs,lastUpdateTime) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                                params![id,name,url,field("contentType"),field("concurrentRate"),field("loginUrl"),field("loginUi"),field("header"),field("jsLib"),row["enabledCookieJar"]==true,field("loginCheckJs"),time])?;
+                            let revision = base["lastUpdateTime"].as_i64();
+                            if !base.is_null() && (base["id"] != id || revision.is_none()) {
+                                return Err("无效的语音服务版本".into());
+                            }
+                            let version = time.max(revision.unwrap_or_default().saturating_add(1));
+                            let fields = params![
+                                id,
+                                name,
+                                url,
+                                field("contentType"),
+                                field("concurrentRate"),
+                                field("loginUrl"),
+                                field("loginUi"),
+                                field("header"),
+                                field("jsLib"),
+                                row["enabledCookieJar"] == true,
+                                field("loginCheckJs"),
+                                version,
+                                revision
+                            ];
+                            let changed = if revision.is_some() {
+                                self.db.execute("UPDATE httpTTS SET name=?2,url=?3,contentType=?4,concurrentRate=?5,loginUrl=?6,loginUi=?7,header=?8,jsLib=?9,enabledCookieJar=?10,loginCheckJs=?11,lastUpdateTime=?12 WHERE id=?1 AND lastUpdateTime=?13", fields)?
+                            } else {
+                                self.db.execute("INSERT INTO httpTTS(id,name,url,contentType,concurrentRate,loginUrl,loginUi,header,jsLib,enabledCookieJar,loginCheckJs,lastUpdateTime) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", &fields[..12])?
+                            };
+                            if changed != 1 {
+                                return Err("语音服务已变更".into());
+                            }
                         }
                         _ => return Err("未知规则类型".into()),
                     }
@@ -675,5 +744,32 @@ fn reviewed_import_checks_both_new_and_replaced_sources() -> Result<()> {
                 .get::<_, i64>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn reviewed_rules_keep_ids_and_abort_when_preview_changed() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let rule = json!({"id":42,"name":"A","rule":"^A","enable":false});
+    let add = json!(["txtRule", [[null, rule]], 1]);
+    db.application("reviewRules", &serde_json::to_vec(&add)?)?;
+    assert!(
+        db.application("reviewRules", &serde_json::to_vec(&add)?)
+            .is_err()
+    );
+    let rows: Vec<Value> = serde_json::from_str(&db.rule_list(true, Some("42"))?)?;
+    let edited = json!({"id":42,"name":"B","rule":"^B"});
+    let update = json!(["txtRule", [[rows[0], edited]], 2]);
+    db.application("reviewRules", &serde_json::to_vec(&update)?)?;
+    let stale = json!(["txtRule", [[null, {"id":43,"name":"C","rule":"C"}], [rows[0], rule]], 3]);
+    assert!(
+        db.application("reviewRules", &serde_json::to_vec(&stale)?)
+            .is_err()
+    );
+    assert_eq!(db.rule_list(true, Some("43"))?, "[]");
+    let saved: Value = serde_json::from_str(&db.rule_list(true, Some("42"))?)?;
+    assert_eq!(saved[0]["name"], "B");
+    assert_eq!(saved[0]["enabled"], false);
     Ok(())
 }
