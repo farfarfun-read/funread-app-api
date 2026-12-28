@@ -469,7 +469,7 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     for (name, text) in [
         (
             "config.xml",
-            r#"<map><string name="keep_light">300</string><string name="screenOrientation">2</string><string name="language">tw</string><string name="doubleHorizontalPage">2</string><int name="ttsTimer" value="12"/><string name="webDavPassword">secret</string></map>"#,
+            r#"<map><string name="appTtsEngine">123</string><string name="keep_light">300</string><string name="screenOrientation">2</string><string name="language">tw</string><string name="doubleHorizontalPage">2</string><int name="ttsTimer" value="12"/><string name="webDavPassword">secret</string></map>"#,
         ),
         (
             "bookshelf.json",
@@ -505,7 +505,7 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     let result: Value = serde_json::from_str(&store.restore_snapshot(load(&[])?)?)?;
     assert_eq!(
         result[0]["settings"],
-        serde_json::json!({"screenOrientation":"2","keep_light":"300","language":"tw","doubleHorizontalPage":"2","ttsTimer":12,"readConfig":[{"textSize":22,"bgStr":"#FFFFFF"}]})
+        serde_json::json!({"appTtsEngine":"123","screenOrientation":"2","keep_light":"300","language":"tw","doubleHorizontalPage":"2","ttsTimer":12,"readConfig":[{"textSize":22,"bgStr":"#FFFFFF"}]})
     );
     assert_eq!(result[0]["androidLocalPending"], 1);
     assert_eq!(result[0]["books"], 2);

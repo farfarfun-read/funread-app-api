@@ -44,6 +44,7 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
                         | "progressBarBehavior"
                         | "prevKeyCodes"
                         | "nextKeyCodes"
+                        | "appTtsEngine"
                 ) =>
             {
                 Value::from(node.text().unwrap_or_default())
