@@ -36,6 +36,11 @@ type Rows = Vec<Vec<Value>>;
 fn reader_files(settings: &Value) -> Vec<(String, u64)> {
     let style = &settings["readingStyle"];
     let mut files = Vec::new();
+    for key in ["dayCover", "nightCover"] {
+        if settings[key] == true {
+            files.push((key.into(), 20 << 20));
+        }
+    }
     if style["font"] == 3 {
         files.push(("reader-font".into(), 32 << 20));
     }
@@ -561,10 +566,16 @@ fn snapshot_stages_only_selected_reader_assets() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("library.db");
     let store = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
-    for name in ["reader-font", "paper-0", "paper-1"] {
+    for name in [
+        "reader-font",
+        "paper-0",
+        "paper-1",
+        "dayCover",
+        "nightCover",
+    ] {
         fs::write(dir.path().join(name), name)?;
     }
-    let settings = serde_json::json!({"readingStyle":{"font":3,"styles":[{"image":"custom"},{"image":"../reader-font"}]}});
+    let settings = serde_json::json!({"dayCover":true, "nightCover":"../reader-font", "readingStyle":{"font":3,"styles":[{"image":"custom"},{"image":"../reader-font"}]}});
     let result: Value = serde_json::from_str(&store.snapshot(settings, false)?()?)?;
     let path = result[0].as_str().unwrap();
     let stage = Path::new(path).parent().unwrap();
@@ -574,5 +585,7 @@ fn snapshot_stages_only_selected_reader_assets() -> Result<()> {
     assert_eq!(fs::read(stage.join("reader-font"))?, b"reader-font");
     assert_eq!(fs::read(stage.join("paper-0"))?, b"paper-0");
     assert!(!stage.join("paper-1").exists());
+    assert_eq!(fs::read(stage.join("dayCover"))?, b"dayCover");
+    assert!(!stage.join("nightCover").exists());
     Ok(())
 }
