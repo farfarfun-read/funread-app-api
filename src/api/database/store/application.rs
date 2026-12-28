@@ -190,6 +190,22 @@ impl Store {
                 let (url,): (String,) = serde_json::from_slice(input)?;
                 self.clear_text(&url)?
             }
+            "seedToc" => {
+                if self
+                    .db
+                    .prepare_cached("SELECT 1 FROM txtTocRules")?
+                    .exists([])?
+                {
+                    0
+                } else {
+                    self.db.execute(
+                        "INSERT INTO txtTocRules(id,name,rule,example,serialNumber,enable)
+                         SELECT value->>'id',value->>'name',value->>'rule',value->>'example',
+                                value->>'serialNumber',value->>'enable' FROM json_each(?)",
+                        [include_str!("../txtTocRule.json")],
+                    )?
+                }
+            }
             "importSources" => self.import_sources(input)?,
             "onlineBook" | "switchOnline" | "autoRefresh" => self.online_book(action, input)?,
             "renameSourceGroup" => self.rename_source_group(input)?,
@@ -771,5 +787,26 @@ fn reviewed_rules_keep_ids_and_abort_when_preview_changed() -> Result<()> {
     let saved: Value = serde_json::from_str(&db.rule_list(true, Some("42"))?)?;
     assert_eq!(saved[0]["name"], "B");
     assert_eq!(saved[0]["enabled"], false);
+    Ok(())
+}
+
+#[test]
+fn android_toc_defaults_keep_order_and_do_not_replace_local_rules() -> Result<()> {
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    db.application("seedToc", b"[]")?;
+    let rows: Vec<Value> = serde_json::from_str(&db.rule_list(true, None)?)?;
+    assert_eq!(rows.len(), 26);
+    assert_eq!(rows[0]["id"], "-1");
+    assert_eq!(rows[25]["id"], "-100");
+    assert_eq!(rows[25]["enabled"], false);
+    assert_eq!(db.toc_patterns()?.len(), 12);
+    for row in rows {
+        fancy_regex::RegexBuilder::new(row["rule"].as_str().unwrap())
+            .delegate_size_limit(2 << 20)
+            .build()?;
+    }
+    db.db.execute("DELETE FROM txtTocRules WHERE id=-1", [])?;
+    db.application("seedToc", b"[]")?;
+    assert_eq!(db.rule_list(true, Some("-1"))?, "[]");
     Ok(())
 }
