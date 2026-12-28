@@ -335,7 +335,51 @@ fn ep_fragment(page: &str, anchor: &str) -> Option<usize> {
         .map(|node| node.range().start)
 }
 
-fn collect_images(page: &str, part: &str, images: &mut Vec<String>) {
+type ChapterPage = (String, Vec<String>, Vec<usize>);
+
+#[derive(Default)]
+struct Illustrations {
+    names: Vec<String>,
+    starts: Vec<usize>,
+}
+
+// Keep the same plain text used by search, narration and saved bookmarks.
+fn illustration_offsets(body: &str, starts: &[usize], text: &str) -> Option<Vec<usize>> {
+    const MARK: char = '\u{fffc}';
+    if starts.is_empty() || text.contains(MARK) {
+        return None;
+    }
+    let mut marked = String::new();
+    let mut last = 0;
+    for &at in starts {
+        marked.push_str(body.get(last..at)?);
+        marked.push(MARK);
+        last = at;
+    }
+    marked.push_str(body.get(last..)?);
+    let mut original = text.chars();
+    let mut offset = 0;
+    let mut offsets = Vec::new();
+    for ch in markup(&marked).ok()?.chars().filter(|c| !c.is_whitespace()) {
+        if ch == MARK {
+            offsets.push(offset);
+            continue;
+        }
+        loop {
+            let next = original.next()?;
+            offset += next.len_utf16();
+            if !next.is_whitespace() {
+                if ch != next {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    (offsets.len() == starts.len() && original.all(char::is_whitespace)).then_some(offsets)
+}
+
+fn collect_images(page: &str, part: &str, base: usize, images: &mut Illustrations) {
     static IMG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r#"(?is)<(?:img|image)\b[^>]*?\s(?:src|(?:xlink:)?href)\s*=\s*["']([^"']{1,4096})["']"#,
@@ -344,14 +388,15 @@ fn collect_images(page: &str, part: &str, images: &mut Vec<String>) {
     });
     for item in IMG
         .captures_iter(part)
-        .take(2048usize.saturating_sub(images.len()))
+        .take(2048usize.saturating_sub(images.names.len()))
     {
         if let Some(path) =
             funread_app_core::epub_read::resolve(page, &item[1].replace("&amp;", "&"))
         {
             let name = path.split('#').next().unwrap_or_default();
             if image_extension(name) {
-                images.push(name.to_owned());
+                images.names.push(name.to_owned());
+                images.starts.push(base + item.get(0).unwrap().start());
             }
         }
     }
@@ -366,20 +411,33 @@ fn image_extension(name: &str) -> bool {
 
 #[test]
 fn only_embedded_chapter_images_are_eligible() {
-    let mut images = Vec::new();
+    let mut images = Illustrations::default();
     collect_images(
         "OPS/p/a.xhtml",
         r#"<img src="../images/a%20b.jpg"/><image xlink:href='雪.svg#fragment'/><img src="https://example.com/p.png"><img src="../../../a.png"><img src="text.xhtml">"#,
+        0,
         &mut images,
     );
-    assert_eq!(images, ["OPS/images/a b.jpg", "OPS/p/雪.svg"]);
+    assert_eq!(images.names, ["OPS/images/a b.jpg", "OPS/p/雪.svg"]);
+}
+
+#[test]
+fn illustrations_keep_plain_utf16_offsets() -> Result<()> {
+    let html = "甲😀<img src='a.png'/><p>乙</p><img src='b.png'/>";
+    let mut images = Illustrations::default();
+    collect_images("a.xhtml", html, 0, &mut images);
+    let text = markup(html)?;
+    let offsets = illustration_offsets(html, &images.starts, &text).unwrap();
+    assert_eq!(offsets, [3, text.encode_utf16().count()]);
+    assert_eq!(illustration_offsets(html, &images.starts, "已编辑"), None);
+    Ok(())
 }
 
 fn epub_body(
     mut book: Epub<BufReader<File>>,
     href: &str,
     next: &str,
-    images: &mut Vec<String>,
+    images: &mut Illustrations,
 ) -> Result<String> {
     let (start, fragment) = href.split_once('#').unwrap_or((href, ""));
     let (end, stop) = next.split_once('#').unwrap_or((next, ""));
@@ -406,7 +464,7 @@ fn epub_body(
         if body.len().saturating_add(part.len()) > 64 << 20 {
             return Err("章节过大".into());
         }
-        collect_images(&path, part, images);
+        collect_images(&path, part, body.len(), images);
         body.push_str(part);
         body.push('\n');
     }
@@ -599,7 +657,7 @@ impl Store {
         url: String,
         index: i32,
         key: &str,
-    ) -> Result<impl FnOnce() -> Result<(String, Vec<String>)> + use<>> {
+    ) -> Result<impl FnOnce() -> Result<ChapterPage> + use<>> {
         let (href,next,from,to,volume):(String,String,Option<u64>,Option<u64>,bool)=self.db.query_row(
             "SELECT coalesce(c.resourceUrl,''),coalesce(n.resourceUrl,''),c.start,c.end,c.isVolume
              FROM chapters c JOIN books b ON c.bookUrl=b.bookUrl
@@ -611,7 +669,8 @@ impl Store {
         Ok(move || {
             let path = Path::new(&url);
             let mut file = BufReader::new(File::open(path)?);
-            let mut images = Vec::new();
+            let mut images = Illustrations::default();
+            let mut offsets = Vec::new();
             let text = match extension(path).as_str() {
                 "txt" | "md" => {
                     let start = from.ok_or("章节起点缺失")?;
@@ -629,12 +688,20 @@ impl Store {
                 "umd" => Umd::read(file)?
                     .chapter(index.try_into()?)
                     .ok_or("UMD 正文缺失")?,
-                "epub" => markup(&epub_body(
-                    Epub::open(file).ok_or("EPUB 文件无效")?,
-                    &href,
-                    &next,
-                    &mut images,
-                )?)?,
+                "epub" => {
+                    let body = epub_body(
+                        Epub::open(file).ok_or("EPUB 文件无效")?,
+                        &href,
+                        &next,
+                        &mut images,
+                    )?;
+                    let text = markup(&body)?;
+                    if edit.is_none() {
+                        offsets =
+                            illustration_offsets(&body, &images.starts, &text).unwrap_or_default();
+                    }
+                    text
+                }
                 "mobi" | "azw" | "azw3" if volume && href == next => String::new(),
                 "mobi" | "azw" | "azw3" => {
                     let mut book = Mobi::open(file, true).ok_or("MOBI 文件无效")?;
@@ -649,7 +716,7 @@ impl Store {
                 }
                 _ => return Err("无法识别电子书格式".into()),
             };
-            Ok((edit.unwrap_or(text), images))
+            Ok((edit.unwrap_or(text), images.names, offsets))
         })
     }
 }
