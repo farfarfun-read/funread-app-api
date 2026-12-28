@@ -169,12 +169,17 @@ impl Directory {
                             let heading = text.chars().count() <= 100
                                 && match selected {
                                     Some(i) if line_start > 0 => custom[i]
-                                        .find_from_pos(&format!("\n{}", raw.trim_end_matches('\r')), 1)
+                                        .find_from_pos(
+                                            &format!("\n{}", raw.trim_end_matches('\r')),
+                                            1,
+                                        )
                                         .is_ok_and(|m| m.is_some()),
                                     Some(i) => custom[i].is_match(raw.trim_end_matches('\r'))?,
                                     None => {
                                         HEADING.is_match(text)
-                                            || custom.iter().any(|r| r.is_match(raw).unwrap_or(false))
+                                            || custom
+                                                .iter()
+                                                .any(|r| r.is_match(raw).unwrap_or(false))
                                     }
                                 };
                             if heading {
@@ -483,12 +488,18 @@ fn image_extension(name: &str) -> bool {
 fn short_text_prefers_first_tied_rule_and_keeps_preface() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("book.txt");
-    fs::write(&path, "第一章 山中来信\n清晨\n第二章 渡口\n河边\n第三章 归来\n家")?;
+    fs::write(
+        &path,
+        "第一章 山中来信\n清晨\n第二章 渡口\n河边\n第三章 归来\n家",
+    )?;
     let rules = [r"(?<=\s)第.章.*$".into(), r"^第.章.*$".into()];
     let book = Directory::text(&path, &rules)?;
     let titles: Vec<_> = book.chapters.iter().map(|c| c.title.as_str()).collect();
     assert_eq!(titles, ["前言", "第二章 渡口", "第三章 归来"]);
-    assert_eq!(book.chapters[0].bytes, Some((0, "第一章 山中来信\n清晨\n".len() as u64)));
+    assert_eq!(
+        book.chapters[0].bytes,
+        Some((0, "第一章 山中来信\n清晨\n".len() as u64))
+    );
     Ok(())
 }
 
