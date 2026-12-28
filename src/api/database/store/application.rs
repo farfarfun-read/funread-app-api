@@ -212,44 +212,65 @@ impl Store {
                 }
                 rows.len()
             }
-            "editSource" => {
-                let (rss, base, draft, now): (bool, Value, Value, i64) =
-                    serde_json::from_slice(input)?;
+            "editSource" | "reviewSources" => {
+                let (rss, rows, mut revision): (bool, Vec<(Value, Value)>, i64) =
+                    if action == "editSource" {
+                        let (rss, base, draft, now): (bool, Value, Value, i64) =
+                            serde_json::from_slice(input)?;
+                        if base.is_null() {
+                            return Err("缺少原来源".into());
+                        }
+                        (rss, vec![(base, draft)], now)
+                    } else {
+                        serde_json::from_slice(input)?
+                    };
                 let key = if rss { "sourceUrl" } else { "bookSourceUrl" };
-                if draft[key] != base[key] {
-                    return Err("编辑时不可变更来源地址".into());
-                }
                 let sql = if rss {
                     "SELECT * FROM rssSources WHERE sourceUrl=?"
                 } else {
                     "SELECT * FROM book_sources WHERE bookSourceUrl=?"
                 };
                 let mut query = self.db.prepare_cached(sql)?;
-                let mut result = query.query([base[key].as_str().ok_or("缺少来源地址")?])?;
-                let row = result.next()?.ok_or("来源已删除")?;
-                for field in row.as_ref().column_names() {
-                    use rusqlite::types::ValueRef;
-                    let same = match row.get_ref(field)? {
-                        ValueRef::Null => base[field].is_null(),
-                        ValueRef::Integer(i) => {
-                            base[field] == i
-                                || base[field].as_bool().is_some_and(|v| i == i64::from(v))
+                let mut drafts = Vec::with_capacity(rows.len());
+                for (base, draft) in rows {
+                    let url = draft[key].as_str().ok_or("缺少来源地址")?;
+                    if base.is_null() {
+                        if query.exists([url])? {
+                            return Err("来源已存在，请重新打开".into());
                         }
-                        ValueRef::Text(s) => base[field].as_str().map(str::as_bytes) == Some(s),
-                        _ => false,
-                    };
-                    if !same {
-                        return Err("来源已变更，请重新打开".into());
+                    } else {
+                        if draft[key] != base[key] {
+                            return Err("编辑时不可变更来源地址".into());
+                        }
+                        let mut result = query.query([url])?;
+                        let row = result.next()?.ok_or("来源已删除")?;
+                        for field in row.as_ref().column_names() {
+                            use rusqlite::types::ValueRef;
+                            let same = match row.get_ref(field)? {
+                                ValueRef::Null => base[field].is_null(),
+                                ValueRef::Integer(i) => {
+                                    base[field] == i
+                                        || base[field].as_bool().is_some_and(|v| i == i64::from(v))
+                                }
+                                ValueRef::Text(s) => {
+                                    base[field].as_str().map(str::as_bytes) == Some(s)
+                                }
+                                _ => false,
+                            };
+                            if !same {
+                                return Err("来源已变更，请重新打开".into());
+                            }
+                        }
+                        revision = revision.max(
+                            base["lastUpdateTime"]
+                                .as_i64()
+                                .unwrap_or_default()
+                                .saturating_add(1),
+                        );
                     }
+                    drafts.push(draft);
                 }
-                drop(result);
-                let revision = now.max(
-                    base["lastUpdateTime"]
-                        .as_i64()
-                        .unwrap_or_default()
-                        .saturating_add(1),
-                );
-                self.import_sources(&serde_json::to_vec(&(rss, true, revision, [draft]))?)?
+                self.import_sources(&serde_json::to_vec(&(rss, true, revision, drafts))?)?
             }
             "removeSelected" => {
                 let (books, rows): (bool, Vec<Value>) = serde_json::from_slice(input)?;
@@ -626,6 +647,29 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
     assert_eq!(
         config,
         serde_json::json!({"useReplaceRule":false,"reSegment":true})
+    );
+    Ok(())
+}
+
+#[test]
+fn reviewed_import_checks_both_new_and_replaced_sources() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let first = json!({"sourceUrl":"a","sourceName":"A"});
+    let next = json!({"sourceUrl":"b","sourceName":"B"});
+    let add = serde_json::to_vec(&json!([true, [[null, first]], 1]))?;
+    db.application("reviewSources", &add)?;
+    assert!(db.application("reviewSources", &add).is_err());
+    let stale = json!([true, [[null, next], [first, first]], 2]);
+    assert!(
+        db.application("reviewSources", &serde_json::to_vec(&stale)?)
+            .is_err()
+    );
+    assert_eq!(
+        db.db
+            .query_row("SELECT count(*) FROM rssSources", [], |row| row
+                .get::<_, i64>(0))?,
+        1
     );
     Ok(())
 }
