@@ -84,8 +84,9 @@ fn text_path(path: &Path, href: &str) -> Result<std::path::PathBuf> {
 
 fn plain_ranges(file: &mut File, mut start: u64, end: u64) -> Result<Vec<(u64, u64)>> {
     file.seek(SeekFrom::Start(start))?;
-    let rows = text_file::plain_chapters(&mut *file, start.try_into()?, end.try_into()?, |_| Some(0))
-        .ok_or("文本分章失败")?;
+    let rows =
+        text_file::plain_chapters(&mut *file, start.try_into()?, end.try_into()?, |_| Some(0))
+            .ok_or("文本分章失败")?;
     let mut ranges = Vec::with_capacity(rows.len());
     for [_, _, _, limit, _] in rows {
         let mut limit = limit as u64;
@@ -330,7 +331,12 @@ impl Directory {
                 file.read_exact(&mut prefix)?;
                 let header = prefix == title.as_bytes();
                 let body = start + if header { title.len() as u64 } else { 0 };
-                let mut at = first + if header { title.encode_utf16().count() as u64 } else { 0 };
+                let mut at = first
+                    + if header {
+                        title.encode_utf16().count() as u64
+                    } else {
+                        0
+                    };
                 if !header {
                     expanded.pop();
                 }
@@ -1274,11 +1280,10 @@ fn split_long_txt_round_trip_preserves_utf16_positions() -> Result<()> {
          INSERT INTO bookmarks SELECT 9,name,author,1,10,'山','水','笔记' FROM books;",
     )?;
     for split in [false, true] {
-        let key: String = store.db.query_row(
-            "SELECT url FROM chapters WHERE [index]=0",
-            [],
-            |r| r.get(0),
-        )?;
+        let key: String =
+            store
+                .db
+                .query_row("SELECT url FROM chapters WHERE [index]=0", [], |r| r.get(0))?;
         store.application("splitLongChapter", &serde_json::to_vec(&(url, key, split))?)?;
         let saved: (usize, usize, usize, usize) = store.db.query_row(
             "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
