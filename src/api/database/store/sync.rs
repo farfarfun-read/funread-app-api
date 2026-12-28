@@ -23,7 +23,7 @@ struct Book {
 }
 
 impl Store {
-    pub(super) fn remote_progress(&self, input: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn remote_progress(&self, input: &[u8], preview: bool) -> Result<Vec<u8>> {
         let (book, remote, now): (Book, Option<String>, i64) = serde_json::from_slice(input)?;
         let chapters = self.db.query_row(
             &self.catalog.queries["BookChapter.getChapterCount"],
@@ -85,6 +85,13 @@ impl Store {
             {
                 return Err("章节标题不匹配，请先更新目录".into());
             }
+            if preview {
+                return Ok(serde_json::to_vec(&(
+                    "download",
+                    title,
+                    row.dur_chapter_pos,
+                ))?);
+            }
             let count = self.db.execute(
                 &self.catalog.queries["Book.applyDownloadedProgress"],
                 params![
@@ -110,6 +117,9 @@ impl Store {
             }
             return Ok(br#"["download"]"#.to_vec());
         }
+        if preview {
+            return Ok(br#"["equal"]"#.to_vec());
+        }
         let count = self.db.execute(
             &self.catalog.queries["Book.markProgressSynced"],
             params![
@@ -129,4 +139,33 @@ impl Store {
         }
         Ok(br#"["equal"]"#.to_vec())
     }
+}
+
+#[test]
+fn preview_does_not_change_the_chapter_or_sync_timestamp() -> Result<()> {
+    let mut store = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    store.db.execute_batch(
+        "INSERT INTO books(bookUrl,origin,name) VALUES('b','s','test');
+        INSERT INTO chapters(bookUrl,[index],url,baseUrl,title,isVolume,isVip,isPay)
+        VALUES ('b',0,'a','','first',0,0,0), ('b',1,'b','','second',0,0,0);",
+    )?;
+    let book = serde_json::json!({"bookUrl":"b","origin":"s","name":"test","author":"","type":0,
+        "syncTime":0,"durChapterIndex":0,"durChapterPos":0,"durChapterTime":0});
+    let remote = serde_json::json!({"name":"test","author":"","durChapterIndex":1,"durChapterPos":8,
+        "durChapterTime":100,"durChapterTitle":"second"});
+    let input = serde_json::to_vec(&(book, remote.to_string(), 200))?;
+    assert_eq!(
+        store.application("previewProgress", &input)?,
+        r#"[["download","second",8],[]]"#
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT durChapterIndex,syncTime FROM books", [], |r| Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, i64>(1)?
+            )))?,
+        (0, 0)
+    );
+    Ok(())
 }

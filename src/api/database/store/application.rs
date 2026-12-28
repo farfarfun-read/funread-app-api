@@ -63,6 +63,7 @@ impl Store {
                             .transpose()?,
                     )?
                 }
+                "previewProgress" => self.remote_progress(input, true)?,
                 "cachedPages" => self.cached_pages(input)?,
                 "sourceVariable" => {
                     let (url,): (String,) = serde_json::from_slice(input)?;
@@ -135,7 +136,7 @@ impl Store {
                 }
                 count
             }
-            "syncProgress" => return self.remote_progress(input),
+            "syncProgress" => return self.remote_progress(input, false),
             "cacheText" | "cacheMedia" => self.store_chapter(action == "cacheMedia", input)?,
             "saveDownloadRange" => {
                 let (url, first, last): (String, String, String) = serde_json::from_slice(input)?;
