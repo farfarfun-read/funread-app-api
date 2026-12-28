@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, params};
 use std::path::PathBuf;
 
 // Length-prefix the book URL so clearing a book also works with '#', '%' and nested URL prefixes.
-fn prefix(url: &str) -> String {
+pub(super) fn prefix(url: &str) -> String {
     format!("text:{}:{url}:", url.len())
 }
 

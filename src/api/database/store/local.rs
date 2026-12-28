@@ -16,6 +16,7 @@ struct Entry {
     volume: bool,
     bytes: Option<(u64, u64)>,
     words: Option<String>,
+    units: u64,
 }
 
 #[derive(Default)]
@@ -93,21 +94,6 @@ impl Directory {
     }
 
     fn text(path: &Path, patterns: &[String]) -> Result<Self> {
-        static HEADING: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"(?i)^(?:序章|楔子|终章|尾声|番外|前言|后记|第\s{0,4}[0-9０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+\s{0,4}[卷章节回话部篇集]|chapter\s+\d+)"
-        ).unwrap()
-        });
-        let custom: Vec<_> = patterns
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                fancy_regex::RegexBuilder::new(&format!("(?m){p}"))
-                    .backtrack_limit(100_000)
-                    .delegate_size_limit(2 << 20)
-                    .build()
-            })
-            .collect::<std::result::Result<_, _>>()?;
         let mut file = BufReader::new(File::open(path)?);
         let mut prefix = Vec::new();
         file.by_ref().take(8192).read_to_end(&mut prefix)?;
@@ -137,9 +123,40 @@ impl Directory {
             }
         }
         temp.as_file().sync_all()?;
-        let mut file = temp.reopen()?;
+        let dir = Self::text_chapters(temp.reopen()?, patterns, &mut [])?;
+        // Only the picker's private staging copy may be replaced.
+        temp.persist(path)?;
+        Ok(dir)
+    }
+
+    fn text_chapters(mut file: File, patterns: &[String], previous: &mut [u64]) -> Result<Self> {
+        static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)^(?:序章|楔子|终章|尾声|番外|前言|后记|第\s{0,4}[0-9０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+\s{0,4}[卷章节回话部篇集]|chapter\s+\d+)"
+        ).unwrap()
+        });
+        let custom: Vec<_> = patterns
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                fancy_regex::RegexBuilder::new(&format!("(?m){p}"))
+                    .backtrack_limit(100_000)
+                    .delegate_size_limit(2 << 20)
+                    .build()
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let mut bytes = [0u8; 32 * 1024];
         let length = file.metadata()?.len();
-        let selected = select_text_rule(&mut file, &custom)?;
+        let explicit = !previous.is_empty();
+        let selected = if explicit {
+            if custom.len() != 1 || previous.last() != Some(&length) {
+                return Err("原文件长度或目录规则已变更".into());
+            }
+            Some(0)
+        } else {
+            select_text_rule(&mut file, &custom)?
+        };
+        let mut boundary = 0;
         let mut headings = Vec::new();
         let mut units = 0_u64;
         let mut line_start = 0;
@@ -153,6 +170,13 @@ impl Directory {
                 return Err("导入文件已变更".into());
             }
             for &byte in &bytes[..n] {
+                if previous.get(boundary) == Some(&offset) {
+                    if byte & 0xc0 == 0x80 {
+                        return Err("旧章节边界无效".into());
+                    }
+                    previous[boundary] = units;
+                    boundary += 1;
+                }
                 offset += 1;
                 // Kotlin String.length counts UTF-16 units, including both halves of a pair.
                 if byte & 0xc0 != 0x80 {
@@ -207,6 +231,14 @@ impl Directory {
         if beginning {
             return Err("空文件".into());
         }
+        if explicit {
+            if boundary + 1 != previous.len() || headings.is_empty() {
+                return Err("未找到匹配的章节或旧目录不完整，保留原目录".into());
+            }
+            previous[boundary] = units;
+            headings[0].0 = 0;
+            headings[0].2 = 0;
+        }
         let mut chapters = Vec::new();
         if headings.is_empty() {
             file.rewind()?;
@@ -248,12 +280,11 @@ impl Directory {
                     title: title.clone(),
                     bytes: Some((*start, end)),
                     words: Some(words),
+                    units: *first,
                     ..Entry::default()
                 });
             }
         }
-        // The Flutter picker passes a private staging copy, never the user's original.
-        temp.persist(path)?;
         Ok(Self {
             chapters,
             ..Self::default()
@@ -693,23 +724,7 @@ impl Store {
                     params![url,filename,dir.title,dir.author,dir.description,dir.chapters.len(),
                         dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
                 }
-                let mut insert = db.prepare_cached(
-                    "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end,wordCount)
-                     VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8,?9)")?;
-                for (index, entry) in dir.chapters.iter().enumerate() {
-                    insert.execute(params![
-                        url,
-                        index,
-                        format!("{url}#{index}"),
-                        entry.title,
-                        entry.volume,
-                        entry.href,
-                        entry.bytes.map(|v| v.0),
-                        entry.bytes.map(|v| v.1),
-                        entry.words
-                    ])?;
-                }
-                Ok(())
+                store.insert_entries(&url, &dir.chapters)
             };
             let saved = write();
             let changes = store.end(saved.is_ok())?;
@@ -720,6 +735,113 @@ impl Store {
                 std::str::from_utf8(&changes)?
             ))
         })
+    }
+
+    fn insert_entries(&self, url: &str, entries: &[Entry]) -> Result<()> {
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end,wordCount)
+             VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8,?9)")?;
+        for (index, entry) in entries.iter().enumerate() {
+            insert.execute(params![
+                url,
+                index,
+                format!("{url}#{index}"),
+                entry.title,
+                entry.volume,
+                entry.href,
+                entry.bytes.map(|v| v.0),
+                entry.bytes.map(|v| v.1),
+                entry.words
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reindex_text(&self, input: &[u8]) -> Result<usize> {
+        let (url, key, pattern): (String, String, String) = serde_json::from_slice(input)?;
+        self.managed(&url)?;
+        if !url.ends_with(".txt") || pattern.is_empty() || pattern.len() > 8192 {
+            return Err("请选择有效的 TXT 目录规则".into());
+        }
+        let db = &self.db;
+        let (name, author, index, pos): (String, String, usize, u64) = db.query_row(
+            "SELECT name,author,durChapterIndex,durChapterPos FROM books
+             WHERE bookUrl=? AND origin='loc_book'",
+            [&url],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if db
+            .prepare("SELECT 1 FROM caches WHERE substr(key,1,length(?1))=?1")?
+            .exists([format!("edit:{}", super::offline::prefix(&url))])?
+        {
+            return Err("本书有已编辑正文，已保留原目录".into());
+        }
+        let mut stmt = db.prepare(&self.catalog.queries["BookChapter.getChapterList"])?;
+        let mut rows = stmt.query([&url])?;
+        let mut offsets = vec![0];
+        let mut current = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, usize>("index")? + 1 != offsets.len()
+                || Some(&row.get::<_, u64>("start")?) != offsets.last()
+            {
+                return Err("原章节范围错误".into());
+            }
+            current |= row.get::<_, String>("url")? == key;
+            offsets.push(row.get("end")?);
+        }
+        if !current {
+            return Err("目录已变更，请重新打开书籍".into());
+        }
+        let dir =
+            Directory::text_chapters(File::open(&url)?, std::slice::from_ref(&pattern), &mut offsets)?;
+        let chapters = dir.chapters;
+        if chapters
+            .iter()
+            .any(|c| c.bytes.is_none_or(|(a, b)| b - a > 64 << 20))
+        {
+            return Err("新章节过长，请选择其它规则".into());
+        }
+        let locate = |i: usize, pos: u64| -> Result<(usize, u64)> {
+            let start = offsets.get(i).ok_or("章节不存在")?;
+            let at = start.checked_add(pos).ok_or("位置越界")?;
+            if offsets.get(i + 1).is_none_or(|&end| end < at) {
+                return Err("书签或进度超出原章节，已保留原目录".into());
+            }
+            let dest = chapters.partition_point(|c| c.units <= at) - 1;
+            Ok((dest, at - chapters[dest].units))
+        };
+        let (index, pos) = locate(index, pos)?;
+        let mut marks = db.prepare(
+            "SELECT time,chapterIndex,chapterPos FROM bookmarks WHERE bookName=? AND bookAuthor=?",
+        )?;
+        let records = marks
+            .query_map((&name, &author), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (time, i, offset) in records {
+            let (dest, position) = locate(i, offset)?;
+            db.execute(
+                "UPDATE bookmarks SET chapterIndex=?,chapterName=?,chapterPos=? WHERE time=?",
+                params![dest, chapters[dest].title, position, time],
+            )?;
+        }
+        db.execute("DELETE FROM chapters WHERE bookUrl=?", [&url])?;
+        self.insert_entries(&url, &chapters)?;
+        db.execute(
+            "UPDATE books SET tocUrl=?,totalChapterNum=?,durChapterIndex=?,durChapterPos=?,
+             durChapterTitle=?,latestChapterTitle=? WHERE bookUrl=?",
+            params![
+                pattern,
+                chapters.len(),
+                index,
+                pos,
+                chapters[index].title,
+                chapters.last().map(|c| &c.title),
+                url
+            ],
+        )?;
+        Ok(chapters.len())
     }
 
     pub(crate) fn epub_image(
@@ -844,6 +966,37 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
         )?;
         assert_eq!(words, format!("{}字", text.encode_utf16().count()));
     }
+    Ok(())
+}
+
+#[test]
+fn manual_txt_rule_moves_bookmarks_and_progress_without_rewriting_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("funread.db");
+    let mut store = Store::open(file.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    let dir = root.path().join("books/local");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("book.txt");
+    let url = path.to_str().unwrap();
+    let first = "第一章 山\n😀\r\n";
+    let text = format!("{first}第二章 水\n尾声\n完。");
+    fs::write(&path, &text)?;
+    Store::prepare_import(url.into(), "山水.txt".into(), 100, &[], None, None)?(&mut store)?;
+    store.db.execute_batch(
+        "UPDATE books SET durChapterIndex=1,durChapterPos=2;
+         INSERT INTO bookmarks SELECT 9,name,author,1,3,'第二章 水','水','笔记' FROM books;",
+    )?;
+    let args = |rule: &str| serde_json::to_vec(&(url, format!("{url}#1"), rule));
+    assert!(store.application("reindexText", &args("^未命中")?).is_err());
+    store.application("reindexText", &args("^第一章|^尾声")?)?;
+    let offset = first.encode_utf16().count();
+    let saved: (usize, usize, usize, usize) = store.db.query_row(
+        "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(saved, (0, offset + 2, 0, offset + 3));
+    assert_eq!(fs::read_to_string(path)?, text);
     Ok(())
 }
 
