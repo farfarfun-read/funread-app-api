@@ -48,5 +48,13 @@ jobs:
           status=0
           cargo fmt --check || status=1
           cargo clippy --locked --all-targets -- -D warnings || status=1
+          export GB2312_REFERENCE="$RUNNER_TEMP/gb2312.txt"
+          python3 - <<'PY'
+          import os, pathlib
+          pairs = (bytes([a,b]) for a in range(161,248) for b in range(161,255))
+          text = ''.join(pair.decode('gb2312', 'ignore') for pair in pairs)
+          assert len(text) == 7445
+          pathlib.Path(os.environ['GB2312_REFERENCE']).write_text(text, encoding='utf8')
+          PY
           cargo test --locked || status=1
           exit "$status"

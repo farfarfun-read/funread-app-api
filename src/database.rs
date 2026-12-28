@@ -36,6 +36,41 @@ fn committed(id: i64) -> Result<std::sync::MutexGuard<'static, HashMap<i64, Stor
         .map_err(|_| "Database lock failed")?)
 }
 
+// The WHATWG gb2312 label accepts GBK extensions and maps two symbols differently.
+static GB2312: LazyLock<HashMap<char, [u8; 2]>> = LazyLock::new(|| {
+    let mut table = HashMap::with_capacity(7445);
+    for (row, columns) in [
+        (1, 1..=94),
+        (2, 17..=66),
+        (2, 69..=78),
+        (2, 81..=92),
+        (3, 1..=94),
+        (4, 1..=83),
+        (5, 1..=86),
+        (6, 1..=24),
+        (6, 33..=56),
+        (7, 1..=33),
+        (7, 49..=81),
+        (8, 1..=26),
+        (8, 37..=73),
+        (9, 4..=79),
+    ]
+    .into_iter()
+    .chain((16..=87).map(|row| (row, 1..=if row == 55 { 89 } else { 94 })))
+    {
+        for column in columns {
+            let pair = [row + 0xa0, column + 0xa0];
+            let ch = match pair {
+                [0xa1, 0xa4] => '・',
+                [0xa1, 0xaa] => '―',
+                _ => encoding_rs::GBK.decode(&pair).0.chars().next().unwrap(),
+            };
+            table.insert(ch, pair);
+        }
+    }
+    table
+});
+
 fn write_text(file: &mut impl std::io::Write, charset: &str, text: &str) -> Result<()> {
     match charset {
         "" | "UTF-8" => file.write_all(text.as_bytes())?,
@@ -49,6 +84,21 @@ fn write_text(file: &mut impl std::io::Write, charset: &str, text: &str) -> Resu
                     u16::to_be_bytes
                 })
                 .collect();
+            file.write_all(&bytes)?;
+        }
+        "GB2312" => {
+            let mut bytes = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                if ch.is_ascii() {
+                    bytes.push(ch as u8);
+                } else {
+                    bytes.extend_from_slice(
+                        GB2312
+                            .get(&ch)
+                            .ok_or("文本包含无法编码的字符，请选择 UTF-8")?,
+                    );
+                }
+            }
             file.write_all(&bytes)?;
         }
         "GBK" | "GB18030" => {
@@ -482,6 +532,26 @@ unsafe extern "C" fn funread_test_store(id: i64, input: *const std::ffi::c_char)
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn strict_gb2312() -> Result<()> {
+        assert_eq!(GB2312.len(), 7445);
+        let mut bytes = Vec::new();
+        write_text(&mut bytes, "GB2312", "A中・―")?;
+        assert_eq!(bytes, [65, 0xd6, 0xd0, 0xa1, 0xa4, 0xa1, 0xaa]);
+        for invalid in ["丂", "😀", "·", "—", "€"] {
+            assert!(write_text(&mut bytes, "GB2312", invalid).is_err());
+        }
+        if let Some(path) = std::env::var_os("GB2312_REFERENCE") {
+            let reference = std::fs::read_to_string(path)?;
+            bytes.clear();
+            write_text(&mut bytes, "GB2312", &reference)?;
+            let mut expected: Vec<_> = GB2312.values().copied().collect();
+            expected.sort_unstable();
+            assert_eq!(bytes, expected.concat());
+        }
+        Ok(())
+    }
 
     #[test]
     fn export_charsets_preserve_unicode_or_reject_loss() -> Result<()> {
