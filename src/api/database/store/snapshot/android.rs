@@ -45,6 +45,8 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
                         | "prevKeyCodes"
                         | "nextKeyCodes"
                         | "appTtsEngine"
+                        | "exportCharset"
+                        | "bookExportFileName"
                 ) =>
             {
                 Value::from(node.text().unwrap_or_default())

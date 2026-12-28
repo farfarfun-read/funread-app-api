@@ -36,6 +36,38 @@ fn committed(id: i64) -> Result<std::sync::MutexGuard<'static, HashMap<i64, Stor
         .map_err(|_| "Database lock failed")?)
 }
 
+fn write_text(file: &mut impl std::io::Write, charset: &str, text: &str) -> Result<()> {
+    match charset {
+        "" | "UTF-8" => file.write_all(text.as_bytes())?,
+        "ASCII" if text.is_ascii() => file.write_all(text.as_bytes())?,
+        "UTF-16" | "UNICODE" | "UTF-16LE" => {
+            let bytes: Vec<u8> = text
+                .encode_utf16()
+                .flat_map(if charset == "UTF-16LE" {
+                    u16::to_le_bytes
+                } else {
+                    u16::to_be_bytes
+                })
+                .collect();
+            file.write_all(&bytes)?;
+        }
+        "GBK" | "GB18030" => {
+            let enc = if charset == "GBK" {
+                encoding_rs::GBK
+            } else {
+                encoding_rs::GB18030
+            };
+            let (bytes, _, invalid) = enc.encode(text);
+            if invalid {
+                return Err("文本包含无法编码的字符，请选择 UTF-8".into());
+            }
+            file.write_all(&bytes)?;
+        }
+        _ => return Err("编码不支持此文本，请选择 UTF-8".into()),
+    }
+    Ok(())
+}
+
 fn export_text(id: i64, input: &str) -> Result<String> {
     use crate::api::progress;
     use funread_app_core::epub_write::{Writer, escape};
@@ -55,6 +87,10 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         omit_title: bool,
         #[serde(default)]
         skip_replace: bool,
+        #[serde(default)]
+        charset: String,
+        #[serde(default)]
+        filename: String,
     }
     let task: Export = serde_json::from_str(input)?;
     if task.entries.is_empty() {
@@ -81,7 +117,13 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         .tempdir_in(&root)?;
     let suffix = if task.epub { "epub" } else { "txt" };
     let name = progress::export_file_name(
-        task.title.encode_utf16().collect(),
+        if task.filename.trim().is_empty() {
+            &task.title
+        } else {
+            &task.filename
+        }
+        .encode_utf16()
+        .collect(),
         None,
         0,
         &suffix.encode_utf16().collect::<Vec<_>>(),
@@ -90,12 +132,22 @@ fn export_text(id: i64, input: &str) -> Result<String> {
     if name.contains(['/', '\\', '\0']) {
         return Err("无效的导出文件名".into());
     }
+    if name.chars().any(char::is_control) || name.len() > 255 {
+        return Err("导出文件名过长或包含控制字符".into());
+    }
     let path = directory.path().join(name);
     let mut file = fs::File::create_new(&path)?;
     let mut writer = if task.epub {
         Some(Writer::new(file.try_clone()?)?)
     } else {
-        writeln!(file, "{}  {}", task.title, task.author)?;
+        if matches!(task.charset.as_str(), "UTF-16" | "UNICODE") {
+            file.write_all(&[0xfe, 0xff])?;
+        }
+        write_text(
+            &mut file,
+            &task.charset,
+            &format!("{}  {}\n", task.title, task.author),
+        )?;
         None
     };
     let filter = committed(id)?.get(&id).ok_or("书库已关闭")?.text_filter(
@@ -146,9 +198,10 @@ fn export_text(id: i64, input: &str) -> Result<String> {
             )?;
         } else {
             if !task.omit_title {
-                writeln!(file, "\n{title}")?;
+                write_text(&mut file, &task.charset, &format!("\n{title}\n"))?;
             }
-            writeln!(file, "{body}")?;
+            write_text(&mut file, &task.charset, body)?;
+            write_text(&mut file, &task.charset, "\n")?;
         }
     }
     if let Some(writer) = writer {
@@ -429,6 +482,19 @@ unsafe extern "C" fn funread_test_store(id: i64, input: *const std::ffi::c_char)
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn export_charsets_preserve_unicode_or_reject_loss() -> Result<()> {
+        let mut bytes = Vec::new();
+        write_text(&mut bytes, "GBK", "中文")?;
+        assert_eq!(bytes, [0xd6, 0xd0, 0xce, 0xc4]);
+        assert!(write_text(&mut bytes, "GBK", "😀").is_err());
+        assert!(write_text(&mut bytes, "ASCII", "雪").is_err());
+        bytes.clear();
+        write_text(&mut bytes, "UTF-16LE", "😀")?;
+        assert_eq!(bytes, [0x3d, 0xd8, 0x00, 0xde]);
+        Ok(())
+    }
 
     #[test]
     fn records_filter_across_devices_without_recounting_imports() -> Result<()> {
