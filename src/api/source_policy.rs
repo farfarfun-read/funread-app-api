@@ -1,4 +1,4 @@
-use super::{network, rate};
+use super::{network, rate, search};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -60,6 +60,12 @@ enum Policy {
     },
     Batch {
         count: usize,
+        limit: Option<usize>,
+    },
+    Search {
+        key: String,
+        precision: bool,
+        rows: Vec<(String, String, String)>,
     },
     Pages {
         kind: PageKind,
@@ -212,7 +218,34 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
             }
             json!({"method":if matches!(status,301..=303) {"GET"} else {method.as_str()}})
         }
-        Policy::Batch { count } => json!({"workers":count.min(4)}),
+        Policy::Batch { count, limit } => {
+            json!({"workers":count.min(limit.unwrap_or(4).clamp(1,4))})
+        }
+        Policy::Search {
+            key,
+            precision,
+            rows,
+        } => {
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|(name, author, source)| search::Row {
+                    name: name.into_bytes(),
+                    author: author.into_bytes(),
+                    origins: vec![source.as_bytes().to_vec()],
+                    source: source.into_bytes(),
+                })
+                .collect();
+            let order = search::merge(key.as_bytes(), precision, 0, &rows);
+            let (first, links) = order[1..].split_at(order[0] as usize);
+            let mut groups = vec![Vec::new(); rows.len()];
+            for &i in first {
+                groups[i as usize].push(i);
+            }
+            for &[i, other] in links.as_chunks::<2>().0 {
+                groups[i as usize].push(other);
+            }
+            json!({"groups":first.iter().map(|&i| &groups[i as usize]).collect::<Vec<_>>()})
+        }
         Policy::Rate { key, rule } => {
             static START: LazyLock<Instant> = LazyLock::new(Instant::now);
             let now = START.elapsed().as_millis() as i64;
@@ -354,6 +387,26 @@ mod tests {
         let seen: Vec<_> = (0..50).map(|n| n.to_string()).collect();
         assert!(page(json!(seen), json!(["50"]))["error"].is_string());
         assert_eq!(page(json!(seen), json!(["end"]))["links"], json!([]));
+    }
+
+    #[test]
+    fn search_groups_keep_distinct_origins_and_exact_titles_first() {
+        let rows = json!([
+            ["雪山", "甲", "a"],
+            ["雪", "乙", "b"],
+            ["雪山", "甲", "c"],
+            ["雪山", "甲", "a"],
+            ["海", "甲", "d"],
+            ["江", "雪", "f"]
+        ]);
+        assert_eq!(
+            apply(json!({"action":"search","key":"雪","precision":true,"rows":rows}))["groups"],
+            json!([[1], [5], [0, 2]])
+        );
+        assert_eq!(
+            apply(json!({"action":"batch","count":10,"limit":2}))["workers"],
+            2
+        );
     }
 
     #[test]
