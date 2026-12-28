@@ -343,6 +343,29 @@ impl Store {
                 }
                 count
             }
+            "articleStyle" | "clearArticles" => {
+                let (origin, revision, previous): (String, i64, i32) =
+                    serde_json::from_slice(input)?;
+                let current = self.db.prepare_cached(
+                    "SELECT 1 FROM rssSources WHERE sourceUrl=? AND lastUpdateTime=? AND articleStyle=?"
+                )?.exists(params![origin,revision,previous])?;
+                if !current {
+                    return Err("订阅源已变更，请重新打开".into());
+                }
+                if action == "clearArticles" {
+                    self.db.execute(&queries["RssArticle.delete"], [origin])?
+                } else {
+                    let next = match previous {
+                        0 => 1,
+                        1 => 2,
+                        _ => 0,
+                    };
+                    self.db.execute(
+                        "UPDATE rssSources SET articleStyle=? WHERE sourceUrl=?",
+                        (next, origin),
+                    )?
+                }
+            }
             "articleContent" => {
                 let (origin, link, revision, content): (String, String, i64, String) =
                     serde_json::from_slice(input)?;

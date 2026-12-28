@@ -196,6 +196,20 @@ mod tests {
                 .get::<_, i64>(0))?,
             4
         );
+        s.db.execute_batch("INSERT INTO rssSources(sourceUrl,sourceName,sourceIcon,enabled,singleUrl,articleStyle,lastUpdateTime)
+            VALUES ('feed','Feed','',1,0,0,10)")?;
+        for i in 0..3 {
+            let input = serde_json::to_vec(&("feed", 10, i))?;
+            s.application("articleStyle", &input)?;
+            assert!(s.application("clearArticles", &input).is_err());
+        }
+        s.application("clearArticles", br#"["feed",10,0]"#)?;
+        assert_eq!(s.article_rows("feed", "s")?, "[]");
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM rssReadRecords", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
         Ok(())
     }
 }
