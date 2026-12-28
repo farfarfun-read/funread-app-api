@@ -22,6 +22,22 @@ const HELPERS: &str = r#"
 if (globalThis.source && typeof source === 'object') {
     source.getVariable = () => source.variable ?? '';
 }
+let ruleRoot;
+function ruleList(rule, root) {
+    if (root == null) root=ruleRoot ?? result;
+    if (typeof root === 'string') root=JSON.parse(root);
+    let values=[root];
+    const path=String(rule).replace(/^\$\.?/, '').replace(/\[(\d+|\*)\]/g, '.$1');
+    for (const key of path.split('.').filter(Boolean)) {
+        values=values.flatMap(obj => {
+            if (obj == null) return [];
+            if (key === '*' && typeof obj === 'object') return Object.values(obj);
+            return Object.hasOwn(obj,key) ? [obj[key]] : [];
+        });
+    }
+    return values.flat().filter(item => item != null).map(item =>
+        typeof item === 'object' ? JSON.stringify(item) : String(item));
+}
 const savedValues = Object.assign(Object.create(null), globalThis.ruleValues);
 const ruleChanges = Object.create(null);
 globalThis.java = Object.freeze({
@@ -41,23 +57,69 @@ globalThis.java = Object.freeze({
     ajaxAll(addresses) { return Array.from(addresses, address => java.ajax(address)); },
     base64Encode(value, flags=2) { return encode64(String(value), flags|0); },
     base64Decode(value, flags=49) {
-        const result=decode64(String(value), typeof flags === 'number' ? flags|0 : 49);
+        if (typeof flags === 'string') return java.bytesToStr(java.base64DecodeToByteArray(value, 49), flags);
+        const result=decode64(String(value), flags|0);
         if (result == null) throw new Error('Invalid Base64');
         return result;
     },
     encodeURI(value) { return encodeForm(String(value)); },
     hexEncodeToString(value) { return encodeHex(String(value)); },
-    getString(rule, root = result) {
-        const parts=String(rule).replace(/^\$\.?/, '').split('.');
-        if (typeof root === 'string') root=JSON.parse(root);
-        for (const part of parts) {
-            if (root == null || !Object.hasOwn(root,part)) return '';
-            root=root[part];
-        }
-        return root == null ? '' : String(root);
-    }
+    strToBytes(value, charset='UTF-8') { return scriptBytes(String(value), String(charset), -1); },
+    bytesToStr(bytes, charset='UTF-8') {
+        if (bytes == null) return null;
+        if (!Number.isSafeInteger(bytes.length) || bytes.length > 1048576) throw new Error('Invalid bytes');
+        return scriptText(Array.from(bytes), String(charset));
+    },
+    base64DecodeToByteArray(value, flags=0) {
+        if (value == null || !String(value).trim()) return null;
+        return scriptBytes(String(value), '', flags & 63);
+    },
+    hexDecodeToByteArray(value) { return scriptBytes(String(value), '', -2); },
+    hexDecodeToString(value) { return java.bytesToStr(java.hexDecodeToByteArray(value)); },
+    setContent(content) { ruleRoot=content; },
+    getStringList(rule, root) { return ruleList(rule, root); },
+    getString(rule, root) { return ruleList(rule, root).join('\n'); }
 });
 "#;
+
+fn script_bytes(value: String, charset: String, mode: i32) -> Option<Vec<i32>> {
+    if value.len() > 4 << 20 {
+        return None;
+    }
+    let bytes = match mode {
+        -1 => {
+            let encoding = encoding_rs::Encoding::for_label(charset.as_bytes())?;
+            let (bytes, _, errors) = encoding.encode(&value);
+            if errors {
+                return None;
+            }
+            bytes.into_owned()
+        }
+        -2 => encoding::decode(&value.encode_utf16().collect::<Vec<_>>(), |unit| {
+            (0xff10..=0xff19)
+                .contains(&unit)
+                .then(|| i32::from(unit - 0xff10))
+        })
+        .ok()?,
+        _ => encoding::base64_decode(value.into_bytes(), mode)?,
+    };
+    (bytes.len() <= 1 << 20).then(|| bytes.into_iter().map(|b| i32::from(b as i8)).collect())
+}
+
+fn script_text(bytes: rquickjs::Array<'_>, charset: String) -> Option<String> {
+    if bytes.len() > 1 << 20 {
+        return None;
+    }
+    let data = bytes
+        .iter::<i32>()
+        .map(|byte| {
+            let b = byte.ok()?;
+            (-128..=255).contains(&b).then_some(b as u8)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let encoding = encoding_rs::Encoding::for_label(charset.as_bytes())?;
+    Some(encoding.decode_without_bom_handling(&data).0.into_owned())
+}
 
 fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
     let globals = ctx.globals();
@@ -104,6 +166,8 @@ fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
             })?,
         )?;
     }
+    globals.set("scriptBytes", Function::new(ctx.clone(), script_bytes)?)?;
+    globals.set("scriptText", Function::new(ctx.clone(), script_text)?)?;
     ctx.eval::<(), _>(HELPERS)?;
     if !request.library.trim().is_empty() {
         ctx.eval::<(), _>(request.library.as_str())?;
@@ -252,6 +316,27 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
     assert_eq!(
         evaluate("java.ajax('/chapter')", false),
         r#"["ajax","/chapter"]"#
+    );
+    assert_eq!(
+        evaluate(
+            "java.setContent({a:[{x:'雪'},{x:2}]}); [java.getStringList('$.a[*].x'),java.getString('a[1].x')]",
+            false
+        ),
+        r#"[[["雪","2"],"2"]]"#
+    );
+    assert_eq!(
+        evaluate(
+            "[java.strToBytes('雪'),java.bytesToStr(java.strToBytes('雪','GBK'),'GBK'), java.hexDecodeToString('e9 9b aa'),java.base64DecodeToByteArray('/w==')]",
+            false
+        ),
+        r#"[[[-23,-101,-86],"雪","雪",[-1]]]"#
+    );
+    assert_eq!(
+        evaluate(
+            "[java.hexDecodeToByteArray('fg'),java.bytesToStr([300]),scriptText(new Array(2000000),'utf8')]",
+            false
+        ),
+        "[[null,null,null]]"
     );
     let request = serde_json::json!({"variables":{},"page":1,"library":"","url":false,
         "script":"java.ajax('/chapter')","replies":{"/chapter":"一"}});
