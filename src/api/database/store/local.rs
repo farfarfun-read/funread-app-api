@@ -25,6 +25,7 @@ struct Directory {
     author: String,
     description: String,
     chapters: Vec<Entry>,
+    charset: Option<String>,
 }
 
 fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Option<usize>> {
@@ -72,6 +73,14 @@ fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Opt
         .map(|(index, _)| index))
 }
 
+fn text_path(path: &Path, href: &str) -> Result<std::path::PathBuf> {
+    let Some(label) = href.strip_prefix("charset:") else {
+        return Ok(path.to_owned());
+    };
+    let codec = Encoding::for_label(label.as_bytes()).ok_or("未知文本编码")?;
+    Ok(path.with_extension(format!("{}.utf8", codec.name())))
+}
+
 impl Directory {
     fn title_from_name(&mut self, filename: &str) {
         let stem = filename.rsplit_once('.').map_or(filename, |(name, _)| name);
@@ -94,6 +103,15 @@ impl Directory {
     }
 
     fn text(path: &Path, patterns: &[String]) -> Result<Self> {
+        Self::decode_text(path, patterns, None, false)
+    }
+
+    fn decode_text(
+        path: &Path,
+        patterns: &[String],
+        charset: Option<&str>,
+        explicit: bool,
+    ) -> Result<Self> {
         let mut file = BufReader::new(File::open(path)?);
         let mut prefix = Vec::new();
         file.by_ref().take(8192).read_to_end(&mut prefix)?;
@@ -101,16 +119,27 @@ impl Directory {
             return Err("空文件".into());
         }
         file.rewind()?;
-        let encoding = Encoding::for_bom(&prefix)
-            .map(|(e, _)| e)
-            .or_else(|| Encoding::for_label(funread_app_core::charset::detect(&prefix).as_bytes()))
-            .ok_or("未知文本编码")?;
+        let bom = Encoding::for_bom(&prefix).map(|(e, _)| e);
+        let encoding = match charset {
+            Some("UTF-16" | "Unicode") => Some(bom.unwrap_or(encoding_rs::UTF_16BE)),
+            Some(name) => Encoding::for_label_no_replacement(name.as_bytes()),
+            None => bom.or_else(|| {
+                Encoding::for_label(funread_app_core::charset::detect(&prefix).as_bytes())
+            }),
+        }
+        .ok_or("未知文本编码")?;
+        if bom.is_some_and(|codec| codec != encoding) {
+            return Err("指定编码与文件头不符".into());
+        }
         let mut decoder = encoding.new_decoder_with_bom_removal();
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("缺少导入目录")?)?;
         let mut bytes = [0u8; 32 * 1024];
         let mut output = String::with_capacity(bytes.len() * 4);
         loop {
             let n = file.read(&mut bytes)?;
+            if charset == Some("ASCII") && !bytes[..n].is_ascii() {
+                return Err("文件包含非 ASCII 字符".into());
+            }
             let (status, consumed, invalid) =
                 decoder.decode_to_string(&bytes[..n], &mut output, n == 0);
             if invalid || consumed != n || status != encoding_rs::CoderResult::InputEmpty {
@@ -123,9 +152,23 @@ impl Directory {
             }
         }
         temp.as_file().sync_all()?;
-        let dir = Self::text_chapters(temp.reopen()?, patterns, &mut [])?;
-        // Only the picker's private staging copy may be replaced.
-        temp.persist(path)?;
+        let mut range = [0, temp.as_file().metadata()?.len()];
+        let mut dir = Self::text_chapters(
+            temp.reopen()?,
+            patterns,
+            if explicit { &mut range } else { &mut [] },
+        )?;
+        dir.charset = Some(charset.unwrap_or(encoding.name()).to_owned());
+        // Keep original TXT bytes for future charset changes, even after a failed transaction.
+        if extension(path) != "txt" {
+            temp.persist(path)?;
+        } else if encoding != encoding_rs::UTF_8 || bom.is_some() {
+            let href = format!("charset:{}", encoding.name());
+            temp.persist(text_path(path, &href)?)?;
+            for chapter in &mut dir.chapters {
+                chapter.href.clone_from(&href);
+            }
+        }
         Ok(dir)
     }
 
@@ -724,6 +767,9 @@ impl Store {
                     params![url,filename,dir.title,dir.author,dir.description,dir.chapters.len(),
                         dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
                 }
+                if let Some(charset) = dir.charset {
+                    db.execute("UPDATE books SET charset=? WHERE bookUrl=?", (charset, &url))?;
+                }
                 store.insert_entries(&url, &dir.chapters, false)
             };
             let saved = write();
@@ -743,7 +789,7 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8,?9)")?;
         for (index, entry) in entries.iter().enumerate() {
             let key = match (rebuilt, entry.bytes) {
-                (true, Some((start, end))) => format!("{url}#{index}:{start}-{end}"),
+                (true, Some((start, end))) => format!("{url}#{index}:{start}-{end}:{}", entry.href),
                 _ => format!("{url}#{index}"),
             };
             insert.execute(params![
@@ -761,10 +807,10 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn reindex_text(&self, input: &[u8]) -> Result<usize> {
-        let (url, key, pattern): (String, String, String) = serde_json::from_slice(input)?;
+    pub(super) fn reindex_text(&self, input: &[u8], change_charset: bool) -> Result<usize> {
+        let (url, key, value): (String, String, String) = serde_json::from_slice(input)?;
         self.managed(&url)?;
-        if !url.ends_with(".txt") || pattern.is_empty() || pattern.len() > 8192 {
+        if !url.ends_with(".txt") || value.is_empty() || value.len() > 8192 {
             return Err("请选择有效的 TXT 目录规则".into());
         }
         let db = &self.db;
@@ -784,23 +830,47 @@ impl Store {
         let mut rows = stmt.query([&url])?;
         let mut offsets = vec![0];
         let mut current = false;
+        let mut href = String::new();
         while let Some(row) = rows.next()? {
             if row.get::<_, usize>("index")? + 1 != offsets.len()
                 || Some(&row.get::<_, u64>("start")?) != offsets.last()
             {
                 return Err("原章节范围错误".into());
             }
-            current |= row.get::<_, String>("url")? == key;
+            if row.get::<_, String>("url")? == key {
+                current = true;
+                href = row.get::<_, Option<String>>("resourceUrl")?.unwrap_or_default();
+            }
             offsets.push(row.get("end")?);
         }
         if !current {
             return Err("目录已变更，请重新打开书籍".into());
         }
-        let dir = Directory::text_chapters(
-            File::open(&url)?,
-            std::slice::from_ref(&pattern),
-            &mut offsets,
-        )?;
+        let path = Path::new(&url);
+        let (dir, pattern) = if change_charset {
+            let rule: String = db.query_row(
+                "SELECT coalesce(tocUrl,'') FROM books WHERE bookUrl=?",
+                [&url],
+                |r| r.get(0),
+            )?;
+            let patterns = if rule.is_empty() {
+                self.toc_patterns()?
+            } else {
+                vec![rule.clone()]
+            };
+            let dir = Directory::decode_text(path, &patterns, Some(&value), !rule.is_empty())?;
+            (dir, rule)
+        } else {
+            let mut dir = Directory::text_chapters(
+                File::open(text_path(path, &href)?)?,
+                std::slice::from_ref(&value),
+                &mut offsets,
+            )?;
+            for chapter in &mut dir.chapters {
+                chapter.href.clone_from(&href);
+            }
+            (dir, value)
+        };
         let chapters = dir.chapters;
         if chapters
             .iter()
@@ -809,6 +879,20 @@ impl Store {
             return Err("新章节过长，请选择其它规则".into());
         }
         let locate = |i: usize, pos: u64| -> Result<(usize, u64)> {
+            if change_charset {
+                let chapter = chapters.get(i).ok_or("新编码下无法定位原章节")?;
+                if pos > 0 {
+                    let (start, end) = chapter.bytes.ok_or("缺少章节范围")?;
+                    let mut file = File::open(text_path(path, &chapter.href)?)?;
+                    file.seek(SeekFrom::Start(start))?;
+                    let mut body = String::new();
+                    file.take(end - start).read_to_string(&mut body)?;
+                    if pos > body.encode_utf16().count() as u64 {
+                        return Err("新编码下无法定位原书签或进度".into());
+                    }
+                }
+                return Ok((i, pos));
+            }
             let start = offsets.get(i).ok_or("章节不存在")?;
             let at = start.checked_add(pos).ok_or("位置越界")?;
             if offsets.get(i + 1).is_none_or(|&end| end < at) {
@@ -837,7 +921,7 @@ impl Store {
         self.insert_entries(&url, &chapters, true)?;
         db.execute(
             "UPDATE books SET tocUrl=?,totalChapterNum=?,durChapterIndex=?,durChapterPos=?,
-             durChapterTitle=?,latestChapterTitle=? WHERE bookUrl=?",
+             durChapterTitle=?,latestChapterTitle=?,charset=coalesce(?,charset) WHERE bookUrl=?",
             params![
                 pattern,
                 chapters.len(),
@@ -845,6 +929,7 @@ impl Store {
                 pos,
                 chapters[index].title,
                 chapters.last().map(|c| &c.title),
+                dir.charset,
                 url
             ],
         )?;
@@ -892,7 +977,12 @@ impl Store {
         let edit = self.chapter_edit(&url, index, key)?;
         Ok(move || {
             let path = Path::new(&url);
-            let mut file = BufReader::new(File::open(path)?);
+            let source = if extension(path) == "txt" {
+                text_path(path, &href)?
+            } else {
+                path.to_owned()
+            };
+            let mut file = BufReader::new(File::open(source)?);
             let mut images = Illustrations::default();
             let mut offsets = Vec::new();
             let text = match extension(path).as_str() {
@@ -973,6 +1063,34 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
         )?;
         assert_eq!(words, format!("{}字", text.encode_utf16().count()));
     }
+    Ok(())
+}
+
+#[test]
+fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("funread.db");
+    let mut store = Store::open(db.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    let dir = root.path().join("books/document");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("book.txt");
+    let url = path.to_str().unwrap();
+    let text = "第一章 雨\n清晨的小路。\n第二章 风\n回家。";
+    let bytes = encoding_rs::GBK.encode(text).0;
+    fs::write(&path, &bytes)?;
+    Store::prepare_import(url.into(), "雨.txt".into(), 1, &[], None, None)?(&mut store)?;
+    let args = serde_json::to_vec(&(url, format!("{url}#0"), "GBK"))?;
+    store.application("changeCharset", &args)?;
+    let key: String = store.db.query_row(
+        "SELECT url FROM chapters WHERE [index]=0",
+        [],
+        |r| r.get(0),
+    )?;
+    let bad = serde_json::to_vec(&(url, &key, "UTF-8"))?;
+    assert!(store.application("changeCharset", &bad).is_err());
+    assert_eq!(fs::read(path)?, bytes.as_ref());
+    let read = store.chapter_file(url.into(), 0, &key)?;
+    assert_eq!(read()?.0, "第一章 雨\n清晨的小路。\n");
     Ok(())
 }
 
