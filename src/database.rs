@@ -51,6 +51,10 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         uuid: String,
         epub: bool,
         entries: Vec<(i32, String, String, bool)>,
+        #[serde(default)]
+        omit_title: bool,
+        #[serde(default)]
+        skip_replace: bool,
     }
     let task: Export = serde_json::from_str(input)?;
     if task.entries.is_empty() {
@@ -98,6 +102,7 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         &task.url,
         &task.title,
         &task.origin,
+        Some(!task.skip_replace),
     )?;
     for (index, key, title, volume) in task.entries {
         let body = if volume && task.origin != "loc_book" {
@@ -140,7 +145,10 @@ fn export_text(id: i64, input: &str) -> Result<String> {
                 volume,
             )?;
         } else {
-            writeln!(file, "\n{title}\n{body}")?;
+            if !task.omit_title {
+                writeln!(file, "\n{title}")?;
+            }
+            writeln!(file, "{body}")?;
         }
     }
     if let Some(writer) = writer {
@@ -199,7 +207,7 @@ pub(crate) fn library(input: &[u8]) -> String {
             let filter = committed(id)?
                 .get(&id)
                 .ok_or("书库已关闭")?
-                .text_filter(&url, &name, &origin)?;
+                .text_filter(&url, &name, &origin, None)?;
             if action == "filteredChapter" {
                 let [body]: [String; 1] = text.try_into().map_err(|_| "需要单章正文")?;
                 let result = filter(body, Some(&chapter))?;

@@ -203,6 +203,7 @@ impl Store {
         url: &str,
         name: &str,
         origin: &str,
+        export_replace: Option<bool>,
     ) -> Result<impl Fn(String, Option<&str>) -> Result<FilteredText> + use<>> {
         let (replace, segment) = self.db.query_row(
             "SELECT CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.useReplaceRule') END,
@@ -211,14 +212,17 @@ impl Store {
             (url, origin),
             |row| Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, Option<bool>>(1)?)),
         ).optional()?.unwrap_or_default();
-        let enabled = replace.unwrap_or(!(origin == "loc_book" && url.ends_with(".epub")));
+        let enabled = export_replace != Some(false)
+            && replace.unwrap_or(!(origin == "loc_book" && url.ends_with(".epub")));
         let rules = self
             .db
             .prepare_cached(&self.catalog.queries["ReplaceRule.findEnabledByScope"])?
             .query_map((name, origin, name, origin), Replacement::read)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(move |mut text: String, chapter: Option<&str>| {
-            if let Some(name) = chapter.filter(|_| segment == Some(true)) {
+            if let Some(name) =
+                chapter.filter(|_| export_replace.is_none() && segment == Some(true))
+            {
                 text = reflow(&text, name)?;
             }
             let mut effective = Vec::new();
@@ -411,11 +415,13 @@ mod tests {
             "INSERT INTO replace_rules(id,name,pattern,replacement,sortOrder,scopeContent,isEnabled)
              VALUES (3,'same','a','b',1,1,1),(2,'same','b','b',2,1,1),(1,'same','b','c',3,1,1)",
         )?;
-        let filter = db.text_filter("book", "test", "origin")?;
+        let filter = db.text_filter("book", "test", "origin", None)?;
         assert_eq!(
             filter("a".into(), Some("chapter"))?,
             ("c".into(), vec![3, 1])
         );
+        let plain = db.text_filter("book", "test", "origin", Some(false))?;
+        assert_eq!(plain("a".into(), Some("chapter"))?, ("a".into(), vec![]));
         Ok(())
     }
 
