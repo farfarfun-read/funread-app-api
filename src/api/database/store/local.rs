@@ -26,6 +26,7 @@ struct Directory {
     description: String,
     chapters: Vec<Entry>,
     charset: Option<String>,
+    toc_rule: Option<String>,
 }
 
 fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Option<usize>> {
@@ -330,6 +331,8 @@ impl Directory {
         }
         Ok(Self {
             chapters,
+            toc_rule: selected
+                .and_then(|i| patterns.iter().filter(|p| !p.is_empty()).nth(i).cloned()),
             ..Self::default()
         })
     }
@@ -452,6 +455,7 @@ impl Directory {
             description: string(&meta["description"]),
             chapters: Vec::new(),
             charset: None,
+            toc_rule: None,
         }
     }
 }
@@ -571,6 +575,7 @@ fn short_text_prefers_first_tied_rule_and_keeps_preface() -> Result<()> {
     let book = Directory::text(&path, &rules)?;
     let titles: Vec<_> = book.chapters.iter().map(|c| c.title.as_str()).collect();
     assert_eq!(titles, ["前言", "第二章 渡口", "第三章 归来"]);
+    assert_eq!(book.toc_rule.as_ref(), rules.first());
     assert_eq!(
         book.chapters[0].bytes,
         Some((0, "第一章 山中来信\n清晨\n".len() as u64))
@@ -770,8 +775,8 @@ impl Store {
                 }
                 if let Some(charset) = dir.charset {
                     db.execute(
-                        "UPDATE books SET charset=? WHERE bookUrl=?",
-                        (charset, &url),
+                        "UPDATE books SET charset=?,tocUrl=? WHERE bookUrl=?",
+                        (charset, dir.toc_rule.unwrap_or_default(), &url),
                     )?;
                 }
                 store.insert_entries(&url, &dir.chapters, false)
@@ -815,7 +820,7 @@ impl Store {
         let (url, key, value): (String, String, String) = serde_json::from_slice(input)?;
         self.managed(&url)?;
         if !url.ends_with(".txt") || value.is_empty() || value.len() > 8192 {
-            return Err("请选择有效的 TXT 目录规则".into());
+            return Err("请选择有效的 TXT 编码或目录规则".into());
         }
         let db = &self.db;
         let (name, author, index, pos): (String, String, usize, u64) = db.query_row(
@@ -865,7 +870,8 @@ impl Store {
                 vec![rule.clone()]
             };
             let dir = Directory::decode_text(path, &patterns, Some(&value), !rule.is_empty())?;
-            (dir, rule)
+            let selected = dir.toc_rule.clone().unwrap_or(rule);
+            (dir, selected)
         } else {
             let mut dir = Directory::text_chapters(
                 File::open(text_path(path, &href)?)?,
