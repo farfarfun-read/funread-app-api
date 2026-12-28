@@ -75,7 +75,29 @@ globalThis.java = Object.freeze({
         if (result == null) throw new Error('Invalid Base64');
         return result;
     },
-    encodeURI(value) { return encodeForm(String(value)); },
+    encodeURI(value, charset='UTF-8') { return encodeForm(String(value),String(charset)); },
+    htmlFormat(value) { return scriptHtml(String(value)); },
+    toNumChapter(value) {
+        if (value == null) return null;
+        const match=/第(.+?)章/.exec(value);
+        if (!match) return value;
+        const n=match[1].replace(/\s/g,'').replace(/[０-９＋－]/g,c=>String.fromCharCode(c.charCodeAt(0)-65248));
+        return '第'+chapterNumber(n)+'章';
+    },
+    timeFormat(time) {
+        return java.timeFormatUTC(time, 'yyyy/MM/dd HH:mm', -new Date(Number(time)).getTimezoneOffset()*60000);
+    },
+    timeFormatUTC(time, format, offset) {
+        const date=new Date(Number(time)+Number(offset));
+        if (!Number.isFinite(date.getTime()) || String(format).length>256) return null;
+        const values={y:date.getUTCFullYear(),M:date.getUTCMonth()+1,d:date.getUTCDate(),H:date.getUTCHours(),
+                      m:date.getUTCMinutes(),s:date.getUTCSeconds(),S:date.getUTCMilliseconds()};
+        return String(format).replace(/'([^']*)'|([yMdHmsS])\2*/g,(token,quoted,key)=>{
+            if (quoted !== undefined) return quoted || "'";
+            const n=token==='yy' ? values.y%100 : values[key];
+            return String(n).padStart(token.length,'0');
+        });
+    },
     hexEncodeToString(value) { return encodeHex(String(value)); },
     strToBytes(value, charset='UTF-8') { return scriptBytes(String(value), String(charset), -1); },
     bytesToStr(bytes, charset='UTF-8') {
@@ -172,14 +194,54 @@ fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         })?,
     )?;
-    for (name, mode) in [("encodeForm", Encoding::Form), ("encodeHex", Encoding::Hex)] {
-        globals.set(
-            name,
-            Function::new(ctx.clone(), move |s: String| {
-                String::from_utf8_lossy(&encoding::encode(s.as_bytes(), mode)).into_owned()
-            })?,
-        )?;
-    }
+    globals.set(
+        "encodeForm",
+        Function::new(ctx.clone(), |s: String, charset: String| {
+            let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) else {
+                return String::new();
+            };
+            let (data, _, errors) = enc.encode(&s);
+            if errors {
+                return String::new();
+            }
+            String::from_utf8_lossy(&encoding::encode(&data, Encoding::Form)).into_owned()
+        })?,
+    )?;
+    globals.set(
+        "encodeHex",
+        Function::new(ctx.clone(), |s: String| {
+            String::from_utf8_lossy(&encoding::encode(s.as_bytes(), Encoding::Hex)).into_owned()
+        })?,
+    )?;
+    globals.set(
+        "chapterNumber",
+        Function::new(ctx.clone(), |value: String| {
+            value
+                .parse::<i32>()
+                .ok()
+                .or_else(|| {
+                    super::chapters::chinese_number(&value.encode_utf16().collect::<Vec<_>>())
+                })
+                .unwrap_or(-1)
+        })?,
+    )?;
+    globals.set(
+        "scriptHtml",
+        Function::new(ctx.clone(), |value: String| {
+            if value.len() > 4 << 20 {
+                return None;
+            }
+            static DECIMAL: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| regex::Regex::new(r"\p{Nd}").unwrap());
+            funread_app_core::html::format_html(
+                &value.encode_utf16().collect::<Vec<_>>(),
+                true,
+                true,
+                |c| Some(DECIMAL.is_match(c.encode_utf8(&mut [0; 4]))),
+            )
+            .map(|text| String::from_utf16_lossy(&text))
+        })?,
+    )?;
     globals.set("scriptBytes", Function::new(ctx.clone(), script_bytes)?)?;
     globals.set("scriptText", Function::new(ctx.clone(), script_text)?)?;
     ctx.eval::<(), _>(HELPERS)?;
@@ -351,6 +413,13 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
             false
         ),
         "[[null,null,null]]"
+    );
+    assert_eq!(
+        evaluate(
+            "[java.toNumChapter('前 第十二章 标题'),java.toNumChapter('第 ３ 章'),java.encodeURI('中 文','GBK'),java.htmlFormat('a<hr>b'),java.timeFormatUTC(0,'yyyy-MM-dd HH:mm:ss.SSS',28800000)]",
+            false
+        ),
+        r#"[["第12章","第3章","%D6%D0+%CE%C4","a\n　　b","1970-01-01 08:00:00.000"]]"#
     );
     let connected = serde_json::json!({
         "variables":{"replyMeta":{"/chapter":["https://example.invalid/chapter",200,"OK","text/plain"]}},

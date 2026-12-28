@@ -197,7 +197,7 @@ fn numeral(unit: u16) -> Option<i32> {
     })
 }
 
-fn chinese_number(text: &[u16]) -> Option<i32> {
+pub(super) fn chinese_number(text: &[u16]) -> Option<i32> {
     // Preserve Java Int overflow and the abbreviated final digit in e.g. 一千二.
     let (mut section, mut digits, mut high) = (0i32, 0i32, 0i32);
     let mut previous = 0;
