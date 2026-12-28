@@ -15,6 +15,7 @@ struct Entry {
     href: String,
     volume: bool,
     bytes: Option<(u64, u64)>,
+    words: Option<String>,
 }
 
 #[derive(Default)]
@@ -94,6 +95,8 @@ impl Directory {
         let mut file = temp.reopen()?;
         let length = file.metadata()?.len();
         let mut headings = Vec::new();
+        let mut units = 0_u64;
+        let mut line_start = 0;
         let mut offset = 0;
         let mut beginning = true;
         let mut title = Vec::new();
@@ -105,6 +108,10 @@ impl Directory {
             }
             for &byte in &bytes[..n] {
                 offset += 1;
+                // Kotlin String.length counts UTF-16 units, including both halves of a pair.
+                if byte & 0xc0 != 0x80 {
+                    units += 1 + u64::from(byte >= 0xf0);
+                }
                 if byte == b'\n' || offset == length {
                     if byte != b'\n' && !skip {
                         title.push(byte);
@@ -119,15 +126,16 @@ impl Directory {
                             {
                                 let from = offset - title.len() as u64 - u64::from(byte == b'\n');
                                 if headings.is_empty() && !beginning && from > 0 {
-                                    headings.push((0, "前言".to_owned()));
+                                    headings.push((0, "前言".to_owned(), 0));
                                 }
-                                headings.push((from, text.to_owned()));
+                                headings.push((from, text.to_owned(), line_start));
                             }
                             beginning = false;
                         }
                     } else {
                         beginning = false;
                     }
+                    line_start = units;
                     title.clear();
                     skip = false;
                 } else if title.len() < 512 {
@@ -168,11 +176,19 @@ impl Directory {
                 start = end;
             }
         } else {
-            for (i, (start, title)) in headings.iter().enumerate() {
+            for (i, (start, title, first)) in headings.iter().enumerate() {
                 let end = headings.get(i + 1).map_or(length, |h| h.0);
+                let count = headings.get(i + 1).map_or(units, |h| h.2) - first;
+                let words = if count > 10_000 {
+                    let value = format!("{:.1}", count as f64 / 10_000.0);
+                    format!("{}万字", value.trim_end_matches(".0"))
+                } else {
+                    format!("{count}字")
+                };
                 chapters.push(Entry {
                     title: title.clone(),
                     bytes: Some((*start, end)),
+                    words: Some(words),
                     ..Entry::default()
                 });
             }
@@ -600,8 +616,8 @@ impl Store {
                         dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
                 }
                 let mut insert = db.prepare_cached(
-                    "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end)
-                     VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8)")?;
+                    "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end,wordCount)
+                     VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8,?9)")?;
                 for (index, entry) in dir.chapters.iter().enumerate() {
                     insert.execute(params![
                         url,
@@ -611,7 +627,8 @@ impl Store {
                         entry.volume,
                         entry.href,
                         entry.bytes.map(|v| v.0),
-                        entry.bytes.map(|v| v.1)
+                        entry.bytes.map(|v| v.1),
+                        entry.words
                     ])?;
                 }
                 Ok(())
@@ -742,6 +759,12 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
     {
         let read = db.chapter_file(url.into(), index as i32, &format!("{url}#{index}"))?;
         assert_eq!(read()?.0, text);
+        let words: String = db.db.query_row(
+            "SELECT wordCount FROM chapters WHERE bookUrl=?1 AND [index]=?2",
+            params![url, index],
+            |row| row.get(0),
+        )?;
+        assert_eq!(words, format!("{}字", text.encode_utf16().count()));
     }
     Ok(())
 }
