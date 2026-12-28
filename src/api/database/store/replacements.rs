@@ -165,30 +165,65 @@ fn export(rows: &[Replacement]) -> Result<Vec<u8>> {
     Ok(funread_app_core::codec::pretty_json(&rows, false)?.into_bytes())
 }
 
+fn reflow(text: &str, title: &str) -> Result<String> {
+    use funread_app_core::reflow::{dictionary, reflow};
+    use std::sync::LazyLock;
+    static PUNCT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\p{P}").unwrap());
+    let raw: Vec<_> = text.encode_utf16().collect();
+    let title: Vec<_> = title.encode_utf16().collect();
+    let words = dictionary(&raw, |c| {
+        Some(if PUNCT.is_match(c.encode_utf8(&mut [0; 4])) {
+            24
+        } else {
+            0
+        })
+    })
+    .ok_or("无法分析对话")?;
+    // Repeat the same sequence on every read so search and bookmarks retain their offsets.
+    let mut state = 1_u32;
+    let output = reflow(&raw, &title, true, &words, || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        Some(f64::from(state) / 4294967296.0)
+    })
+    .ok_or("无法重新分段")?;
+    Ok(String::from_utf16(&output)?)
+}
+
+#[test]
+fn reflow_joins_broken_lines_without_losing_supplementary_characters() -> Result<()> {
+    assert_eq!(reflow("标题\n甲😀\n乙。\n丙", "标题")?, "甲😀乙。\n丙");
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn text_filter(
         &self,
         url: &str,
         name: &str,
         origin: &str,
-    ) -> Result<impl Fn(String, bool) -> Result<String> + use<>> {
-        let enabled = self.db.query_row(
-            "SELECT CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.useReplaceRule') END
+    ) -> Result<impl Fn(String, Option<&str>) -> Result<String> + use<>> {
+        let (replace, segment) = self.db.query_row(
+            "SELECT CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.useReplaceRule') END,
+             CASE WHEN json_valid(readConfig) THEN json_extract(readConfig,'$.reSegment') END
              FROM books WHERE bookUrl=? AND origin=?",
             (url, origin),
-            |row| row.get::<_, Option<bool>>(0),
-        ).optional()?.flatten().unwrap_or(!(origin == "loc_book" && url.ends_with(".epub")));
+            |row| Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, Option<bool>>(1)?)),
+        ).optional()?.unwrap_or_default();
+        let enabled = replace.unwrap_or(!(origin == "loc_book" && url.ends_with(".epub")));
         let rules = self
             .db
             .prepare_cached(&self.catalog.queries["ReplaceRule.findEnabledByScope"])?
             .query_map((name, origin, name, origin), Replacement::read)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(move |mut text: String, title: bool| {
+        Ok(move |mut text: String, chapter: Option<&str>| {
+            if let Some(name) = chapter.filter(|_| segment == Some(true)) {
+                text = reflow(&text, name)?;
+            }
             if !enabled {
                 return Ok(text);
             }
             for rule in &rules {
-                if if title {
+                if if chapter.is_none() {
                     rule.scope_title
                 } else {
                     rule.scope_content

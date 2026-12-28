@@ -116,8 +116,8 @@ fn export_text(id: i64, input: &str) -> Result<String> {
                 .cached_text(&task.url, index, &key)?
                 .ok_or("请先完成章节缓存")?
         };
-        let body = filter(body, false)?;
-        let title = filter(title, true)?;
+        let body = filter(body, Some(&title))?;
+        let title = filter(title, None)?;
         let body = if body
             .lines()
             .next()
@@ -186,15 +186,23 @@ pub(crate) fn library(input: &[u8]) -> String {
             return Ok(format!("[{},[]]", Store::preview_replacement(args.get())?));
         }
         if action == "filteredText" {
-            let (url, name, origin, title, text): (String, String, String, bool, Vec<String>) =
-                serde_json::from_str(args.get())?;
+            #[derive(serde::Deserialize)]
+            struct Filter(
+                String,
+                String,
+                String,
+                bool,
+                Vec<String>,
+                #[serde(default)] String,
+            );
+            let Filter(url, name, origin, title, text, chapter) = serde_json::from_str(args.get())?;
             let filter = committed(id)?
                 .get(&id)
                 .ok_or("书库已关闭")?
                 .text_filter(&url, &name, &origin)?;
             let values = text
                 .into_iter()
-                .map(|s| filter(s, title))
+                .map(|s| filter(s, (!title).then_some(chapter.as_str())))
                 .collect::<Result<Vec<_>>>()?;
             return Ok(format!("[{},[]]", serde_json::to_string(&values)?));
         }

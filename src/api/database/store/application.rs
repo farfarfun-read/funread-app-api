@@ -141,7 +141,7 @@ impl Store {
         let queries = &self.catalog.queries;
         let count = match action {
             "editChapter" => self.edit_chapter(input)?,
-            "bookReplace" | "bookAnimation" | "bookSpeech" => {
+            "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" => {
                 let (url, origin, config, value): (String, String, Option<String>, Value) =
                     serde_json::from_slice(input)?;
                 let field = match action {
@@ -150,6 +150,7 @@ impl Store {
                     {
                         "ttsEngine"
                     }
+                    "bookReflow" if value.is_boolean() => "reSegment",
                     "bookReplace" if value.is_boolean() => "useReplaceRule",
                     "bookAnimation" if value.is_null() || matches!(value.as_i64(), Some(0..=4)) => {
                         "pageAnim"
@@ -611,6 +612,7 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
     assert!(db.application("bookAnimation", update).is_err());
     let mut config = serde_json::json!({"pageAnim":3});
     for (key, value) in [
+        ("bookReflow", Value::Bool(true)),
         ("bookReplace", Value::Bool(false)),
         ("bookAnimation", Value::Null),
     ] {
@@ -621,6 +623,9 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
             .query_row("SELECT readConfig FROM books", [], |r| r.get(0))?;
         config = serde_json::from_str(&saved)?;
     }
-    assert_eq!(config, serde_json::json!({"useReplaceRule":false}));
+    assert_eq!(
+        config,
+        serde_json::json!({"useReplaceRule":false,"reSegment":true})
+    );
     Ok(())
 }
