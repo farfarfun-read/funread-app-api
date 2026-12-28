@@ -724,7 +724,7 @@ impl Store {
                     params![url,filename,dir.title,dir.author,dir.description,dir.chapters.len(),
                         dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
                 }
-                store.insert_entries(&url, &dir.chapters)
+                store.insert_entries(&url, &dir.chapters, false)
             };
             let saved = write();
             let changes = store.end(saved.is_ok())?;
@@ -737,15 +737,19 @@ impl Store {
         })
     }
 
-    fn insert_entries(&self, url: &str, entries: &[Entry]) -> Result<()> {
+    fn insert_entries(&self, url: &str, entries: &[Entry], rebuilt: bool) -> Result<()> {
         let mut insert = self.db.prepare_cached(
             "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end,wordCount)
              VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8,?9)")?;
         for (index, entry) in entries.iter().enumerate() {
+            let key = match (rebuilt, entry.bytes) {
+                (true, Some((start, end))) => format!("{url}#{index}:{start}-{end}"),
+                _ => format!("{url}#{index}"),
+            };
             insert.execute(params![
                 url,
                 index,
-                format!("{url}#{index}"),
+                key,
                 entry.title,
                 entry.volume,
                 entry.href,
@@ -792,8 +796,11 @@ impl Store {
         if !current {
             return Err("目录已变更，请重新打开书籍".into());
         }
-        let dir =
-            Directory::text_chapters(File::open(&url)?, std::slice::from_ref(&pattern), &mut offsets)?;
+        let dir = Directory::text_chapters(
+            File::open(&url)?,
+            std::slice::from_ref(&pattern),
+            &mut offsets,
+        )?;
         let chapters = dir.chapters;
         if chapters
             .iter()
@@ -827,7 +834,7 @@ impl Store {
             )?;
         }
         db.execute("DELETE FROM chapters WHERE bookUrl=?", [&url])?;
-        self.insert_entries(&url, &chapters)?;
+        self.insert_entries(&url, &chapters, true)?;
         db.execute(
             "UPDATE books SET tocUrl=?,totalChapterNum=?,durChapterIndex=?,durChapterPos=?,
              durChapterTitle=?,latestChapterTitle=? WHERE bookUrl=?",
@@ -996,6 +1003,7 @@ fn manual_txt_rule_moves_bookmarks_and_progress_without_rewriting_text() -> Resu
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     assert_eq!(saved, (0, offset + 2, 0, offset + 3));
+    assert!(store.application("reindexText", &args("^第二章")?).is_err());
     assert_eq!(fs::read_to_string(path)?, text);
     Ok(())
 }
