@@ -45,13 +45,29 @@ fn reader_files(settings: &Value) -> Vec<(String, u64)> {
         files.push(("reader-font".into(), 32 << 20));
     }
     if let Some(styles) = style["styles"].as_array() {
-        for (index, paper) in styles.iter().take(16).enumerate() {
+        for (index, paper) in styles.iter().take(200).enumerate() {
             if paper["image"] == "custom" {
-                files.push((format!("paper-{index}"), 20 << 20));
+                let slot = paper["slot"].as_u64().filter(|&n| n < 200);
+                let slot = slot.unwrap_or(index as u64);
+                files.push((format!("paper-{slot}"), 20 << 20));
             }
         }
+        files.sort_unstable();
+        files.dedup();
     }
     files
+}
+
+#[test]
+fn reader_paper_slots_survive_deleting_a_preceding_style() {
+    let settings = serde_json::json!({"readingStyle":{"styles":[
+        {"image":"custom","slot":27}, {"image":"custom","slot":"../secret"},
+        {"image":"custom","slot":27}
+    ]}});
+    assert_eq!(
+        reader_files(&settings),
+        [("paper-1".into(), 20 << 20), ("paper-27".into(), 20 << 20)]
+    );
 }
 
 fn field(row: &[Value], index: usize) -> Result<&str> {

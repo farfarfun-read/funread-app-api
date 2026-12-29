@@ -63,6 +63,7 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
             serde_json::to_string(imports::route(path.as_bytes(), host.as_bytes()))
         }
         43 => return sources::management_order(bytes),
+        44 => serde_json::to_string(&theme::export_reader_package(bytes)?),
         42 => {
             let data: &str = serde_json::from_slice(bytes).ok()?;
             serde_json::to_string(&theme::reader_package(data)?)

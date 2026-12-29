@@ -294,6 +294,91 @@ fn a_linked_destination_cannot_redirect_a_style_import() -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn export_reader_package(bytes: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Write};
+
+    if bytes.len() > 48 << 20 {
+        return None;
+    }
+    let [mut config, assets]: [Value; 2] = serde_json::from_slice(bytes).ok()?;
+    let name = config["name"].as_str()?.trim();
+    if name.is_empty() || name.len() > 256 {
+        return None;
+    }
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let mut remaining = 32usize << 20;
+    for (field, kind) in [
+        ("textFont", ""),
+        ("bgStr", "bgType"),
+        ("bgStrNight", "bgTypeNight"),
+    ] {
+        let Some(encoded) = assets[field].as_str() else {
+            if field == "textFont" {
+                config[field] = "".into();
+            } else if config[kind] == 2 {
+                return None;
+            }
+            continue;
+        };
+        let data = STANDARD.decode(encoded).ok()?;
+        if data.is_empty() {
+            return None;
+        }
+        remaining = remaining.checked_sub(data.len())?;
+        let ext = if field == "textFont" {
+            match data.get(..4)? {
+                b"OTTO" => "otf",
+                b"ttcf" => "ttc",
+                _ => "ttf",
+            }
+        } else {
+            config[kind] = 2.into();
+            match data.get(..4)? {
+                b"\x89PNG" => "png",
+                b"RIFF" => "webp",
+                _ => "jpg",
+            }
+        };
+        // Android keeps an existing file of the same name when importing another preset.
+        let file = format!("{field}-{:x}.{ext}", Sha256::digest(&data));
+        zip.start_file(&file, options).ok()?;
+        zip.write_all(&data).ok()?;
+        config[field] = file.into();
+    }
+    let json = serde_json::to_vec(&config).ok()?;
+    if json.len() > remaining || json.len() > 256 << 10 {
+        return None;
+    }
+    zip.start_file("readConfig.json", options).ok()?;
+    zip.write_all(&json).ok()?;
+    Some(STANDARD.encode(zip.finish().ok()?.into_inner()))
+}
+
+#[test]
+fn exported_layout_round_trips_without_local_paths() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut config = serde_json::json!({
+        "name": "夜读", "bgType": 0, "bgStr": "#123456", "textFont": "/local/private.ttf",
+        "bgTypeNight": 2, "bgStrNight": "/local/bg.png"
+    });
+    let assets = serde_json::json!({
+        "bgStrNight": STANDARD.encode(b"\x89PNGabc"), "textFont": STANDARD.encode(b"OTTOabc")
+    });
+    let pack = |c: &Value, a: &Value| export_reader_package(&serde_json::to_vec(&[c, a]).unwrap());
+    let read = reader_package(&pack(&config, &assets).unwrap()).unwrap();
+    assert_eq!(read["assets"], assets);
+    assert_eq!(read["config"]["bgStr"], "#123456");
+    assert!(!read.to_string().contains("/local/"));
+    assert!(pack(&config, &Value::Null).is_none());
+    config["bgTypeNight"] = 0.into();
+    config["bgStrNight"] = "#000000".into();
+    let plain = reader_package(&pack(&config, &Value::Null).unwrap()).unwrap();
+    assert_eq!(plain["config"]["textFont"], "");
+}
+
 // Never unpack a shared layout to disk. Only return explicitly referenced assets.
 pub(super) fn reader_package(encoded: &str) -> Option<Value> {
     use base64::{Engine, engine::general_purpose::STANDARD};
