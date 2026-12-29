@@ -249,7 +249,11 @@ mod tests {
                     output.as_mut_ptr(),
                 )
             };
-            output[..length * 2].iter().step_by(2).copied().collect::<Vec<_>>()
+            output[..length * 2]
+                .iter()
+                .step_by(2)
+                .copied()
+                .collect::<Vec<_>>()
         };
         assert_eq!(lines(&[1, '！' as i32, '》' as i32, !2]), [3, 5]);
         assert_eq!(lines(&[1, 2, '。' as i32, !2]), [1, 3, 5]);
