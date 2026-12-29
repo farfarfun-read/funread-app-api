@@ -228,16 +228,24 @@ impl Store {
                 self.online_book(action, input)?
             }
             "finishPreview" => {
-                let (url, origin, name, author, revision, keep): (&str, &str, &str, &str, i64, bool) =
-                    serde_json::from_slice(input)?;
+                let (url, origin, name, author, revision, keep): (
+                    &str,
+                    &str,
+                    &str,
+                    &str,
+                    i64,
+                    bool,
+                ) = serde_json::from_slice(input)?;
                 let sql = if keep {
                     "UPDATE books SET type=type & ~1024"
                 } else {
                     "DELETE FROM books"
                 };
                 let count = self.db.execute(
-                    &format!("{sql} WHERE bookUrl=? AND origin=? AND name=? AND author=?
-                        AND lastCheckTime=? AND (type & 1024)!=0 AND (type & 256)=0"),
+                    &format!(
+                        "{sql} WHERE bookUrl=? AND origin=? AND name=? AND author=?
+                        AND lastCheckTime=? AND (type & 1024)!=0 AND (type & 256)=0"
+                    ),
                     (url, origin, name, author, revision),
                 )?;
                 if count != 1 {

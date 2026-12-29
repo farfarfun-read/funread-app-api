@@ -313,21 +313,31 @@ fn preview_is_hidden_and_only_the_same_unsaved_revision_can_be_discarded() -> Re
     db.application("importSources", &serde_json::to_vec(&source)?)?;
     let book = json!({"bookUrl":"b","tocUrl":"list","origin":"http://lan","name":"书","author":"甲","kind":"小说","wordCount":"12万"});
     let chapter = json!({"title":"第一章","url":"c","vip":false,"volume":false,"pay":false});
-    let create = |time: i64| serde_json::to_vec(&json!([book,[chapter],7,null,time]));
-    let finish = |time: i64, keep: bool| serde_json::to_vec(&json!(["b","http://lan","书","甲",time,keep]));
+    let create = |time: i64| serde_json::to_vec(&json!([book, [chapter], 7, null, time]));
+    let finish = |time: i64, keep: bool| {
+        serde_json::to_vec(&json!(["b", "http://lan", "书", "甲", time, keep]))
+    };
+    let empty = |result: String| {
+        let rows: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(rows[0].as_array().unwrap().len(), 1); // column names only
+    };
     db.application("previewOnline", &create(1)?)?;
-    assert_eq!(db.application("books", b"[]")?, "[[],[]]");
-    assert_eq!(db.application("lastRead", b"[]")?, "[[],[]]");
+    empty(db.application("books", b"[]")?);
+    empty(db.application("lastRead", b"[]")?);
     assert!(db.application("onlineBook", &create(2)?).is_err());
     db.application("finishPreview", &finish(1, false)?)?;
-    assert_eq!(db.application("chapters", br#"["b"]"#)?, "[[],[]]");
+    empty(db.application("chapters", br#"["b"]"#)?);
     db.application("previewOnline", &create(2)?)?;
     assert!(db.application("finishPreview", &finish(1, false)?).is_err());
     db.application("finishPreview", &finish(2, true)?)?;
     assert!(db.application("finishPreview", &finish(2, false)?).is_err());
     let books: Value = serde_json::from_str(&db.application("books", b"[]")?)?;
-    assert_eq!(books[0][0]["type"], 8);
-    assert_eq!(books[0][0]["kind"], "小说");
-    assert_eq!(books[0][0]["wordCount"], "12万");
+    assert_eq!(books[0].as_array().unwrap().len(), 2);
+    let saved: (i32, String, String) =
+        db.db
+            .query_row("SELECT type,kind,wordCount FROM books", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+    assert_eq!(saved, (8, "小说".into(), "12万".into()));
     Ok(())
 }
