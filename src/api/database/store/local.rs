@@ -523,22 +523,65 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-fn ep_fragment(page: &str, anchor: &str) -> Option<usize> {
-    if anchor.is_empty() {
-        return None;
-    }
-    let doc = roxmltree::Document::parse_with_options(
+fn epub_part(page: &str, start: &str, stop: &str, tags: i64) -> Result<String> {
+    let Ok(doc) = roxmltree::Document::parse_with_options(
         page,
         roxmltree::ParsingOptions {
             allow_dtd: true,
             nodes_limit: 500_000,
             entity_resolver: None,
         },
-    )
-    .ok()?;
-    doc.descendants()
-        .find(|node| node.attribute("id") == Some(anchor) || node.attribute("name") == Some(anchor))
-        .map(|node| node.range().start)
+    ) else {
+        // Some older EPUBs contain HTML void elements without an XML closing slash.
+        static RUBY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?is)<(?:rp|rt)\b[^>]*>.*?</(?:rp|rt)\s*>").unwrap());
+        static TITLE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?is)<h[1-6]\b[^>]*>.*?</h[1-6]\s*>").unwrap());
+        let mut result = page.to_owned();
+        for (bit, rule) in [(2, &TITLE), (4, &RUBY)] {
+            if tags & bit != 0 {
+                result = rule.replace_all(&result, "").into_owned();
+            }
+        }
+        return Ok(result);
+    };
+    let fragment = |id: &str, fallback| {
+        if id.is_empty() {
+            return fallback;
+        }
+        doc.descendants()
+            .find(|node| node.attribute("id") == Some(id) || node.attribute("name") == Some(id))
+            .map_or(fallback, |node| node.range().start)
+    };
+    let mut from = fragment(start, 0);
+    let to = fragment(stop, page.len());
+    if from > to {
+        return Err("EPUB 章节范围错误".into());
+    }
+    let mut visible = String::new();
+    for node in doc.descendants().filter(roxmltree::Node::is_element) {
+        let range = node.range();
+        if range.start >= to {
+            break;
+        }
+        if range.end <= from {
+            continue;
+        }
+        let skip = match node.tag_name().name() {
+            "title" | "head" | "style" | "script" => true,
+            "rt" | "rp" => tags & 4 != 0,
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => tags & 2 != 0,
+            _ => false,
+        };
+        if skip || node.attribute("style").is_some_and(|s| s.contains("display:none")) {
+            if from < range.start {
+                visible.push_str(&page[from..range.start]);
+            }
+            from = range.end.min(to);
+        }
+    }
+    visible.push_str(&page[from..to]);
+    Ok(visible)
 }
 
 type ChapterPage = (String, Vec<String>, Vec<usize>);
@@ -659,11 +702,31 @@ fn illustrations_keep_plain_utf16_offsets() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn epub_fragment_filters_titles_and_pronunciation_before_collecting_images() -> Result<()> {
+    let page = r#"<html><head><title>书名</title></head><body>开头<h2 id="a">标题<img src="a.png"/></h2>
+        <ruby>山<rp>（</rp><rt>shān</rt><rp>）</rp></ruby>😀<img src="b.png"/>
+        <div style="display:none">隐藏</div><h1 id="b">下一章</h1></body></html>"#;
+    let part = epub_part(page, "a", "b", 6)?;
+    assert_eq!(markup(&part)?.trim(), "山😀");
+    let mut images = Illustrations::default();
+    collect_images("OPS/p.xhtml", &part, 0, &mut images);
+    assert_eq!(images.names, ["OPS/b.png"]);
+    assert_eq!(illustration_offsets(&part, &images.starts, &markup(&part)?), Some(vec![3]));
+    assert!(epub_part(page, "a", "b", 2)?.contains("shān"));
+    assert!(epub_part(page, "a", "b", 4)?.contains("标题"));
+    assert!(epub_part(page, "b", "a", 0).is_err());
+    let broken = "<h1>甲</h1><br><ruby>乙<rt>yi</rt></ruby>";
+    assert_eq!(epub_part(broken, "", "", 6)?, "<br><ruby>乙</ruby>");
+    Ok(())
+}
+
 fn epub_body(
     mut book: Epub<BufReader<File>>,
     href: &str,
     next: &str,
     images: &mut Illustrations,
+    tags: i64,
 ) -> Result<String> {
     let (start, fragment) = href.split_once('#').unwrap_or((href, ""));
     let (end, stop) = next.split_once('#').unwrap_or((next, ""));
@@ -676,22 +739,17 @@ fn epub_body(
         let bytes = book.resource(&path).ok_or("EPUB 正文缺失")?;
         let encoding = Encoding::for_bom(&bytes).map_or(encoding_rs::UTF_8, |(e, _)| e);
         let page = encoding.decode(&bytes).0.replace("&nbsp;", "&#160;");
-        let from = if path == start {
-            ep_fragment(&page, fragment).unwrap_or_default()
-        } else {
-            0
-        };
-        let to = if path == end {
-            ep_fragment(&page, stop).unwrap_or(page.len())
-        } else {
-            page.len()
-        };
-        let part = page.get(from..to).ok_or("EPUB 章节范围错误")?;
+        let part = epub_part(
+            &page,
+            if path == start { fragment } else { "" },
+            if path == end { stop } else { "" },
+            tags,
+        )?;
         if body.len().saturating_add(part.len()) > 64 << 20 {
             return Err("章节过大".into());
         }
-        collect_images(&path, part, body.len(), images);
-        body.push_str(part);
+        collect_images(&path, &part, body.len(), images);
+        body.push_str(&part);
         body.push('\n');
     }
     Ok(body)
@@ -1053,16 +1111,19 @@ impl Store {
         key: &str,
     ) -> Result<impl FnOnce() -> Result<ChapterPage> + use<>> {
         let step = if self.reversed_toc(&url)? { -1 } else { 1 };
-        let (href, next, from, to, volume, physical): (
+        let (href, next, from, to, volume, physical, tags): (
             String,
             String,
             Option<u64>,
             Option<u64>,
             bool,
             usize,
+            i64,
         ) = self.db.query_row(
             "SELECT coalesce(c.resourceUrl,''),coalesce(n.resourceUrl,''),c.start,c.end,c.isVolume,
-             CASE WHEN ?4=-1 THEN b.totalChapterNum-1-c.[index] ELSE c.[index] END
+             CASE WHEN ?4=-1 THEN b.totalChapterNum-1-c.[index] ELSE c.[index] END,
+             CASE WHEN json_valid(b.readConfig) THEN
+               CAST(coalesce(json_extract(b.readConfig,'$.delTag'),0) AS INTEGER) ELSE 0 END
              FROM chapters c JOIN books b ON c.bookUrl=b.bookUrl
              LEFT JOIN chapters n ON n.bookUrl=c.bookUrl AND n.[index]=c.[index]+?4
              WHERE b.bookUrl=?1 AND b.origin='loc_book' AND c.[index]=?2 AND c.url=?3",
@@ -1075,6 +1136,7 @@ impl Store {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )?;
@@ -1111,6 +1173,7 @@ impl Store {
                         &href,
                         &next,
                         &mut images,
+                        tags,
                     )?;
                     let text = markup(&body)?;
                     if edit.is_none() {

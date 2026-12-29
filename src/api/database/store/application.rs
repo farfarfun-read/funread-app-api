@@ -166,8 +166,9 @@ impl Store {
             "editChapter" => self.edit_chapter(input)?,
             "keepTitle" => self.set_keep_title(input)?,
             "bookSimulation" => self.book_simulation(input)?,
-            "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" | "bookImageStyle" => {
-                let (url, origin, config, value): (String, String, Option<String>, Value) =
+            "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" | "bookImageStyle"
+            | "bookEpubTag" => {
+                let (url, origin, config, mut value): (String, String, Option<String>, Value) =
                     serde_json::from_slice(input)?;
                 let field = match action {
                     "bookSpeech"
@@ -177,6 +178,14 @@ impl Store {
                     }
                     "bookReflow" if value.is_boolean() => "reSegment",
                     "bookReplace" if value.is_boolean() => "useReplaceRule",
+                    "bookEpubTag" if origin == "loc_book" && url.ends_with(".epub") => {
+                        let tag @ (2 | 4) = value.as_i64().unwrap_or(0) else {
+                            return Err("不支持的 EPUB 标签".into());
+                        };
+                        let current: Value = serde_json::from_str(config.as_deref().unwrap_or("{}"))?;
+                        value = Value::from(current["delTag"].as_i64().unwrap_or(0) ^ tag);
+                        "delTag"
+                    }
                     "bookImageStyle"
                         if matches!(
                             value.as_str(),
@@ -810,6 +819,26 @@ fn flutter_actions_commit_changes_and_reject_unscoped_deletes() -> Result<()> {
     assert_eq!(db.records("", 0)?.total, 0);
     assert!(db.application("write", b"[]").is_err());
     assert_eq!(apply(&mut db, "groups", b"[]")?[0][0][0], "groupId");
+    Ok(())
+}
+
+#[test]
+fn epub_tag_toggles_keep_other_bits_and_reject_stale_settings() -> Result<()> {
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    db.db.execute(
+        "INSERT INTO books(bookUrl,origin,readConfig) VALUES ('x.epub','loc_book','{\"delTag\":9}')",
+        [],
+    )?;
+    let update = |tag: i64| serde_json::to_vec(&("x.epub", "loc_book", r#"{"delTag":9}"#, tag));
+    assert!(db.application("bookEpubTag", &update(6)?).is_err());
+    db.application("bookEpubTag", &update(4)?)?;
+    assert!(db.application("bookEpubTag", &update(2)?).is_err());
+    let tags: i64 = db.db.query_row(
+        "SELECT json_extract(readConfig,'$.delTag') FROM books",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(tags, 13);
     Ok(())
 }
 
