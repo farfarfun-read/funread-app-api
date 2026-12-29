@@ -22,6 +22,12 @@ const HELPERS: &str = r#"
 if (globalThis.source && typeof source === 'object') {
     source.getVariable = () => source.variable ?? '';
 }
+if (globalThis.book && typeof book === 'object') {
+    let values;
+    try { values = JSON.parse(book.variable); } catch (_) {}
+    book.getVariable = key => values && Object.hasOwn(values, key) && typeof values[key] === 'string'
+        ? values[key] : '';
+}
 let ruleRoot;
 function ruleList(rule, root) {
     if (root == null) root=ruleRoot ?? result;
@@ -382,6 +388,19 @@ pub(super) fn parts(bytes: &[u8]) -> Option<String> {
     let text: String = serde_json::from_slice(bytes).ok()?;
     let units: Vec<_> = text.encode_utf16().collect();
     serde_json::to_string(&rules::script_parts(&units, true, false, false)).ok()
+}
+
+#[test]
+fn book_and_source_variables_are_independent() {
+    let input = serde_json::json!({
+        "variables":{"source":{"variable":"源"},"book":{"variable":r#"{"custom":"本书"}"#}},
+        "script":"[source.getVariable(),book.getVariable('custom'),book.getVariable('missing'),book.getVariable('toString')]",
+        "library":"","url":false,"page":1
+    });
+    assert_eq!(
+        execute(&serde_json::to_vec(&input).unwrap()),
+        r#"[["源","本书","",""]]"#
+    );
 }
 
 #[test]

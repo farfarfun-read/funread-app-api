@@ -16,6 +16,7 @@ struct OnlineBook {
     cover_url: Option<String>,
     kind: Option<String>,
     word_count: Option<String>,
+    variable: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,8 +163,9 @@ impl Store {
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [&old])?;
             self.db.execute("UPDATE books SET bookUrl=?,origin=?,originName=?,tocUrl=?,intro=?,coverUrl=?,type=?,
-                totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=?,latestChapterTime=?,lastCheckCount=0,kind=?,wordCount=? WHERE bookUrl=?",
-                params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,book.kind,book.word_count,old])?;
+                totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=?,latestChapterTime=?,lastCheckCount=0,kind=?,wordCount=?,
+                variable=CASE WHEN origin=? THEN variable ELSE NULL END WHERE bookUrl=?",
+                params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,book.kind,book.word_count,book.origin,old])?;
         } else if let Some(old) = previous.as_i64() {
             if action == "autoRefresh"
                 && !self
@@ -209,11 +211,17 @@ impl Store {
             } else {
                 kind
             };
+            if let Some(data) = &book.variable
+                && (data.len() > 1024 * 1024
+                    || serde_json::from_str::<serde_json::Map<String, Value>>(data).is_err())
+            {
+                return Err("无效的书籍变量".into());
+            }
             self.db.execute("INSERT INTO books(bookUrl,tocUrl,origin,originName,name,author,intro,coverUrl,type,totalChapterNum,
-                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16)",
+                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17)",
                 params![url,book.toc_url,book.origin,origin_name,book.name,book.author,book.intro,book.cover_url,kind,entries.len(),
-                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count])?;
+                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count,book.variable])?;
         }
         let mut insert = self.db.prepare_cached(
             "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay) VALUES(?,?,?,?,?,?,?,?)")?;
@@ -302,6 +310,39 @@ fn online_import_and_directory_refresh_are_atomic() -> Result<()> {
                 .get::<_, i32>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn book_variable_is_scoped_to_a_book_and_preserves_other_keys() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let sources = json!([false,false,7,[
+        {"bookSourceUrl":"http://one","bookSourceName":"主"},
+        {"bookSourceUrl":"http://two","bookSourceName":"备"}
+    ]]);
+    db.application("importSources", &serde_json::to_vec(&sources)?)?;
+    let old = r#"{"custom":"一","other":"保留"}"#;
+    let mut book = json!({"bookUrl":"a","tocUrl":"list","origin":"http://one","name":"书","author":"甲","variable":old});
+    let chapter = json!({"title":"第一章","url":"c","vip":false,"volume":false,"pay":false});
+    let create = json!([book, [chapter], 7, null, 8]);
+    db.application("onlineBook", &serde_json::to_vec(&create)?)?;
+    let edit = json!(["a", "http://one", "书", "甲", old, "二"]);
+    let input = serde_json::to_vec(&edit)?;
+    db.application("saveBookVariable", &input)?;
+    assert!(db.application("saveBookVariable", &input).is_err());
+    let read = |db: &Store| -> Result<Option<String>> {
+        Ok(db
+            .db
+            .query_row("SELECT variable FROM books", [], |r| r.get(0))?)
+    };
+    let updated: Value = serde_json::from_str(&read(&db)?.unwrap())?;
+    assert_eq!(updated, json!({"custom":"二","other":"保留"}));
+    book["bookUrl"] = "b".into();
+    book["origin"] = "http://two".into();
+    let switch = json!([book, [chapter], 7, ["a", "http://one", "书", "甲", 8], 9]);
+    db.application("switchOnline", &serde_json::to_vec(&switch)?)?;
+    assert_eq!(read(&db)?, None);
     Ok(())
 }
 

@@ -541,6 +541,30 @@ impl Store {
                 }
                 return self.save_articles(input);
             }
+            "saveBookVariable" => {
+                let (url, origin, name, author, old, value): (
+                    &str,
+                    &str,
+                    &str,
+                    &str,
+                    Option<&str>,
+                    &str,
+                ) = serde_json::from_slice(input)?;
+                if value.len() > 1024 * 1024 {
+                    return Err("书籍变量过大".into());
+                }
+                let count = self.db.execute(
+                    "UPDATE books SET variable=json_patch(coalesce(nullif(variable,''),'{}'),
+                     json_object('custom',nullif(?6,'')))
+                     WHERE bookUrl=?1 AND origin=?2 AND name=?3 AND author=?4 AND variable IS ?5
+                     AND origin!='loc_book' AND json_type(coalesce(nullif(variable,''),'{}'))='object'",
+                    params![url, origin, name, author, old, value],
+                )?;
+                if count != 1 {
+                    return Err("书籍或变量已变更，请重新打开".into());
+                }
+                count
+            }
             "saveVariable" => {
                 let (url, old, value): (String, String, String) = serde_json::from_slice(input)?;
                 if self.source_variable(&url)? != old || value.len() > 1024 * 1024 {
