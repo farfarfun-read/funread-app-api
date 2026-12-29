@@ -205,7 +205,9 @@ impl Store {
                 count
             }
             "syncProgress" => return self.remote_progress(input, false),
-            "cacheText" | "cacheMedia" => self.store_chapter(action == "cacheMedia", input)?,
+            "cacheText" | "cacheMedia" | "refreshAfter" | "refreshAll" => {
+                self.store_chapter(action, input)?
+            }
             "saveDownloadRange" => {
                 let (url, first, last): (String, String, String) = serde_json::from_slice(input)?;
                 let count = self.db.execute(

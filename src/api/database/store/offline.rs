@@ -258,7 +258,8 @@ impl Store {
         Ok(serde_json::to_vec(&rows)?)
     }
 
-    pub(super) fn store_chapter(&self, media: bool, input: &[u8]) -> Result<usize> {
+    pub(super) fn store_chapter(&self, action: &str, input: &[u8]) -> Result<usize> {
+        let media = action == "cacheMedia";
         let (url, index, key, origin, revision, body): (String, i32, String, String, i64, String) =
             serde_json::from_slice(input)?;
         if body.trim().is_empty() || body.len() > 32 << 20 {
@@ -273,6 +274,15 @@ impl Store {
             {
                 return Err("无效的离线媒体记录".into());
             }
+        }
+        // Invalidate the range only when the current chapter can be replaced in this transaction.
+        if matches!(action, "refreshAfter" | "refreshAll") {
+            let first = if action == "refreshAll" { 0 } else { index };
+            self.db.execute(
+                "DELETE FROM caches WHERE key IN
+                 (SELECT ?1 || url FROM chapters WHERE bookUrl=?2 AND [index]>=?3)",
+                params![prefix(&url), url, first],
+            )?;
         }
         let count=self.db.execute(
             "INSERT OR REPLACE INTO caches(key,value,deadline)
@@ -348,6 +358,44 @@ fn reverse_directory_keeps_identity_and_rolls_back_bad_bookmarks() -> Result<()>
     db.application("reverseToc", restore)?;
     assert!(!db.reversed_toc("b")?);
     assert_eq!(db.cached_text("b", 0, "a")?.as_deref(), Some("changed"));
+    Ok(())
+}
+
+#[test]
+fn refresh_range_keeps_book_edits_and_rolls_back_on_stale_source() -> Result<()> {
+    let mut store = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    store.db.execute_batch(
+        "INSERT INTO book_sources(bookSourceUrl,bookSourceName,bookSourceType,lastUpdateTime,respondTime,weight)
+         VALUES('s','source',0,7,0,0);
+         INSERT INTO books(bookUrl,origin,name) VALUES('b','s','book')",
+    )?;
+    for (index, key) in ["a", "b", "c", "d"].iter().enumerate() {
+        store.db.execute(
+            "INSERT INTO chapters(bookUrl,[index],url,baseUrl,title,isVolume,isVip,isPay)
+             VALUES('b',?1,?2,'',?2,0,0,0)",
+            params![index, key],
+        )?;
+        store.application(
+            "cacheText",
+            &serde_json::to_vec(&("b", index, key, "s", 7, "old"))?,
+        )?;
+    }
+    store.application("editChapter", br#"["b",3,"d",null,"edited",null]"#)?;
+    store.application("keepTitle", br#"["b",2,"c",true]"#)?;
+    assert!(
+        store
+            .application("refreshAll", br#"["b",1,"b","s",6,"bad"]"#)
+            .is_err()
+    );
+    assert_eq!(store.cached_pages(br#"["b"]"#)?, b"[0,1,2,3]");
+    let current = br#"["b",1,"b","s",7,"fresh"]"#;
+    store.application("refreshAfter", current)?;
+    assert_eq!(store.cached_pages(br#"["b"]"#)?, b"[0,1,3]");
+    assert_eq!(store.cached_text("b", 1, "b")?.as_deref(), Some("fresh"));
+    store.application("refreshAll", current)?;
+    assert_eq!(store.cached_pages(br#"["b"]"#)?, b"[1,3]");
+    assert_eq!(store.cached_text("b", 3, "d")?.as_deref(), Some("edited"));
+    assert!(store.keep_title("b", "c")?);
     Ok(())
 }
 
