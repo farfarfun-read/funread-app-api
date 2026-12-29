@@ -90,6 +90,60 @@ impl Store {
         Ok(changed)
     }
 
+    pub(super) fn cache_candidates(&self, input: &[u8]) -> Result<usize> {
+        let (origin, revision, name, now, rows): (String, i64, String, i64, Vec<Value>) =
+            serde_json::from_slice(input)?;
+        if name.trim().is_empty() || now < revision {
+            return Err("无效的换源结果".into());
+        }
+        let (label, kind, order): (String, i32, i32) = self.db.query_row(
+            "SELECT bookSourceName,bookSourceType,customOrder FROM book_sources
+             WHERE bookSourceUrl=? AND lastUpdateTime=? AND enabled=1",
+            (&origin, revision),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        self.db.execute(
+            "DELETE FROM searchBooks WHERE origin=? AND name=? AND time<=?",
+            (&origin, &name, now),
+        )?;
+        // Persist only display fields. Source sessions and book variables belong to their owners.
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO searchBooks(bookUrl,origin,originName,type,name,author,tocUrl,time,originOrder,
+             intro,coverUrl,kind,wordCount,latestChapterTitle,chapterWordCountText,chapterWordCount,respondTime)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(bookUrl) DO NOTHING",
+        )?;
+        let mut count = 0;
+        for row in rows {
+            if row["origin"] != origin || row["name"] != name {
+                return Err("书源或书名不匹配".into());
+            }
+            let url = row["bookUrl"]
+                .as_str()
+                .filter(|u| !u.trim().is_empty())
+                .ok_or("缺少书籍地址")?;
+            count += insert.execute(params![
+                url,
+                origin,
+                label,
+                kind,
+                name,
+                row["author"].as_str().unwrap_or_default(),
+                row["tocUrl"].as_str().unwrap_or_default(),
+                now,
+                order,
+                row["intro"].as_str(),
+                row["coverUrl"].as_str(),
+                row["kind"].as_str(),
+                row["wordCount"].as_str(),
+                row["latestChapterTitle"].as_str(),
+                row["chapterWordCountText"].as_str(),
+                row["chapterWordCount"].as_i64().unwrap_or(-1),
+                row["respondTime"].as_i64().unwrap_or(-1),
+            ])?;
+        }
+        Ok(count)
+    }
+
     pub(super) fn online_book(&self, action: &str, input: &[u8]) -> Result<usize> {
         let (book, entries, source_time, previous, now): (
             OnlineBook,
@@ -310,6 +364,30 @@ fn online_import_and_directory_refresh_are_atomic() -> Result<()> {
                 .get::<_, i32>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn change_source_cache_checks_origin_revision_and_omits_private_fields() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let source = json!({"bookSourceUrl":"http://one","bookSourceName":"主"});
+    let sources = json!([false, false, 7, [source]]);
+    db.application("importSources", &serde_json::to_vec(&sources)?)?;
+    let row = json!({"name":"书","author":"甲","bookUrl":"a",
+        "origin":"http://one","variable":"private"});
+    let save = |revision: i64, rows: Value| {
+        serde_json::to_vec(&json!(["http://one", revision, "书", 10, rows]))
+    };
+    db.application("cacheCandidates", &save(7, json!([row]))?)?;
+    for input in [save(6, json!([]))?, save(7, json!([{"origin":"other"}]))?] {
+        assert!(db.application("cacheCandidates", &input).is_err());
+    }
+    let matches = db.application("candidates", r#"["书"]"#.as_bytes())?;
+    assert!(matches.contains("甲") && !matches.contains("private"));
+    db.application("cacheCandidates", &save(7, json!([]))?)?;
+    let matches = db.application("candidates", r#"["书"]"#.as_bytes())?;
+    assert!(!matches.contains("甲"));
     Ok(())
 }
 

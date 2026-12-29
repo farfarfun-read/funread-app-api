@@ -33,6 +33,7 @@ impl Store {
             "byAuthor" => "Book.getBookByNameAndAuthor",
             "find" => "Book.flowSearch",
             "searchKeys" => "Book.searchKeys",
+            "candidates" => "SearchBook.enabledByName",
             "chapters" => "BookChapter.getChapterList",
             "chapter" => "BookChapter.getChapter",
             "chapterSearch" => "BookChapter.search",
@@ -225,6 +226,7 @@ impl Store {
                 }
             }
             "importSources" => self.import_sources(input)?,
+            "cacheCandidates" => self.cache_candidates(input)?,
             "onlineBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
                 self.online_book(action, input)?
             }
