@@ -41,20 +41,30 @@ fn reader_files(settings: &Value) -> Vec<(String, u64)> {
             files.push((key.into(), 20 << 20));
         }
     }
-    if style["font"] == 3 {
-        files.push(("reader-font".into(), 32 << 20));
-    }
+    let font = |layout: &Value| {
+        if layout["font"] != 3 {
+            return None;
+        }
+        let name = match layout.get("fontSlot") {
+            None => "reader-font".into(),
+            Some(slot) => format!("reader-font-{}", slot.as_u64().filter(|&n| n <= 202)?),
+        };
+        Some((name, 32 << 20))
+    };
+    files.extend(font(style));
+    files.extend(font(&style["sharedLayout"]));
     if let Some(styles) = style["styles"].as_array() {
         for (index, paper) in styles.iter().take(200).enumerate() {
+            files.extend(font(&paper["layout"]));
             if paper["image"] == "custom" {
                 let slot = paper["slot"].as_u64().filter(|&n| n < 200);
                 let slot = slot.unwrap_or(index as u64);
                 files.push((format!("paper-{slot}"), 20 << 20));
             }
         }
-        files.sort_unstable();
-        files.dedup();
     }
+    files.sort_unstable();
+    files.dedup();
     files
 }
 
@@ -591,6 +601,9 @@ fn snapshot_stages_only_selected_reader_assets() -> Result<()> {
     let store = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
     for name in [
         "reader-font",
+        "reader-font-1",
+        "reader-font-2",
+        "reader-font-3",
         "paper-0",
         "paper-1",
         "dayCover",
@@ -598,14 +611,28 @@ fn snapshot_stages_only_selected_reader_assets() -> Result<()> {
     ] {
         fs::write(dir.path().join(name), name)?;
     }
-    let settings = serde_json::json!({"dayCover":true, "nightCover":"../reader-font", "readingStyle":{"font":3,"styles":[{"image":"custom"},{"image":"../reader-font"}]}});
+    let settings = serde_json::json!({
+        "dayCover":true, "nightCover":"../reader-font", "readingStyle":{
+            "font":3, "sharedLayout":{"font":3, "fontSlot":1},
+            "styles":[
+                {"image":"custom","layout":{"font":3, "fontSlot":2}},
+                {"image":"../reader-font","layout":{"font":3, "fontSlot":"../reader-font-3"}},
+                {"layout":{"font":3, "fontSlot":1}},
+                {"layout":{"font":1, "fontSlot":3}}
+            ]
+        }
+    });
     let result: Value = serde_json::from_str(&store.snapshot(settings, false)?()?)?;
     let path = result[0].as_str().unwrap();
     let stage = Path::new(path).parent().unwrap();
     Store::prepare_snapshot(store.backup_root()?, path, &["settings".into()])?;
     assert!(!stage.join("reader-font").exists());
+    assert!(!stage.join("reader-font-1").exists());
     Store::prepare_snapshot(store.backup_root()?, path, &[])?;
     assert_eq!(fs::read(stage.join("reader-font"))?, b"reader-font");
+    assert_eq!(fs::read(stage.join("reader-font-1"))?, b"reader-font-1");
+    assert_eq!(fs::read(stage.join("reader-font-2"))?, b"reader-font-2");
+    assert!(!stage.join("reader-font-3").exists());
     assert_eq!(fs::read(stage.join("paper-0"))?, b"paper-0");
     assert!(!stage.join("paper-1").exists());
     assert_eq!(fs::read(stage.join("dayCover"))?, b"dayCover");
