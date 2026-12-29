@@ -101,7 +101,12 @@ impl Store {
             if legacy && table == "chapters" {
                 continue;
             }
-            let mut stmt = self.db.prepare(&format!("SELECT * FROM [{table}]"))?;
+            let filter = match table {
+                "books" => " WHERE (type & 1024)=0",
+                "chapters" => " WHERE bookUrl IN (SELECT bookUrl FROM books WHERE (type & 1024)=0)",
+                _ => "",
+            };
+            let mut stmt = self.db.prepare(&format!("SELECT * FROM [{table}]{filter}"))?;
             let bytes = Self::read_rows(&mut stmt, [], false)?;
             let (table, bytes) = if legacy {
                 android::export(table, &bytes)?

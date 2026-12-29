@@ -224,7 +224,31 @@ impl Store {
                 }
             }
             "importSources" => self.import_sources(input)?,
-            "onlineBook" | "switchOnline" | "autoRefresh" => self.online_book(action, input)?,
+            "onlineBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
+                self.online_book(action, input)?
+            }
+            "finishPreview" => {
+                let (url, origin, name, author, revision, keep): (&str, &str, &str, &str, i64, bool) =
+                    serde_json::from_slice(input)?;
+                let sql = if keep {
+                    "UPDATE books SET type=type & ~1024"
+                } else {
+                    "DELETE FROM books"
+                };
+                let count = self.db.execute(
+                    &format!("{sql} WHERE bookUrl=? AND origin=? AND name=? AND author=?
+                        AND lastCheckTime=? AND (type & 1024)!=0 AND (type & 256)=0"),
+                    (url, origin, name, author, revision),
+                )?;
+                if count != 1 {
+                    return Err("试读书籍已变更".into());
+                }
+                if !keep {
+                    self.clear_text(url)?;
+                    self.remove_chapter_edits(url)?;
+                }
+                count
+            }
             "renameSourceGroup" => self.rename_source_group(input)?,
             "groupSources" | "addSourceGroups" | "removeSourceGroups" => {
                 let (books, rows, group): (bool, Vec<Value>, String) =

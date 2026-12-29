@@ -14,6 +14,8 @@ struct OnlineBook {
     author: String,
     intro: Option<String>,
     cover_url: Option<String>,
+    kind: Option<String>,
+    word_count: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +114,9 @@ impl Store {
             2 => 64,
             _ => return Err("该书源提供文件下载，请使用本地导入".into()),
         };
+        if action == "previewOnline" && !previous.is_null() {
+            return Err("试读不能覆盖已有书籍".into());
+        }
         if action == "switchOnline" {
             let (old, origin, name, author, time): (String, String, String, String, i64) =
                 serde_json::from_value(previous)?;
@@ -157,8 +162,8 @@ impl Store {
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [&old])?;
             self.db.execute("UPDATE books SET bookUrl=?,origin=?,originName=?,tocUrl=?,intro=?,coverUrl=?,type=?,
-                totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=?,latestChapterTime=?,lastCheckCount=0 WHERE bookUrl=?",
-                params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,old])?;
+                totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=?,latestChapterTime=?,lastCheckCount=0,kind=?,wordCount=? WHERE bookUrl=?",
+                params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,book.kind,book.word_count,old])?;
         } else if let Some(old) = previous.as_i64() {
             if action == "autoRefresh"
                 && !self
@@ -189,7 +194,7 @@ impl Store {
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [url])?;
         } else {
-            if !previous.is_null() || action != "onlineBook" {
+            if !previous.is_null() || !matches!(action, "onlineBook" | "previewOnline") {
                 return Err("无效的目录版本".into());
             }
             if self.db.query_row(
@@ -199,11 +204,16 @@ impl Store {
             )? {
                 return Err("书架中已有同名同作者书籍".into());
             }
+            let kind = if action == "previewOnline" {
+                kind | crate::api::books::TEMPORARY
+            } else {
+                kind
+            };
             self.db.execute("INSERT INTO books(bookUrl,tocUrl,origin,originName,name,author,intro,coverUrl,type,totalChapterNum,
-                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order])
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14)",
+                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16)",
                 params![url,book.toc_url,book.origin,origin_name,book.name,book.author,book.intro,book.cover_url,kind,entries.len(),
-                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?])?;
+                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count])?;
         }
         let mut insert = self.db.prepare_cached(
             "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay) VALUES(?,?,?,?,?,?,?,?)")?;
@@ -292,5 +302,32 @@ fn online_import_and_directory_refresh_are_atomic() -> Result<()> {
                 .get::<_, i32>(0))?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn preview_is_hidden_and_only_the_same_unsaved_revision_can_be_discarded() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let source = json!([false,false,7,[{"bookSourceUrl":"http://lan","bookSourceName":"源"}]]);
+    db.application("importSources", &serde_json::to_vec(&source)?)?;
+    let book = json!({"bookUrl":"b","tocUrl":"list","origin":"http://lan","name":"书","author":"甲","kind":"小说","wordCount":"12万"});
+    let chapter = json!({"title":"第一章","url":"c","vip":false,"volume":false,"pay":false});
+    let create = |time: i64| serde_json::to_vec(&json!([book,[chapter],7,null,time]));
+    let finish = |time: i64, keep: bool| serde_json::to_vec(&json!(["b","http://lan","书","甲",time,keep]));
+    db.application("previewOnline", &create(1)?)?;
+    assert_eq!(db.application("books", b"[]")?, "[[],[]]");
+    assert_eq!(db.application("lastRead", b"[]")?, "[[],[]]");
+    assert!(db.application("onlineBook", &create(2)?).is_err());
+    db.application("finishPreview", &finish(1, false)?)?;
+    assert_eq!(db.application("chapters", br#"["b"]"#)?, "[[],[]]");
+    db.application("previewOnline", &create(2)?)?;
+    assert!(db.application("finishPreview", &finish(1, false)?).is_err());
+    db.application("finishPreview", &finish(2, true)?)?;
+    assert!(db.application("finishPreview", &finish(2, false)?).is_err());
+    let books: Value = serde_json::from_str(&db.application("books", b"[]")?)?;
+    assert_eq!(books[0][0]["type"], 8);
+    assert_eq!(books[0][0]["kind"], "小说");
+    assert_eq!(books[0][0]["wordCount"], "12万");
     Ok(())
 }
