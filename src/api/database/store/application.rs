@@ -32,6 +32,7 @@ impl Store {
             "byName" => "Book.findByName",
             "byAuthor" => "Book.getBookByNameAndAuthor",
             "find" => "Book.flowSearch",
+            "searchKeys" => "Book.searchKeys",
             "chapters" => "BookChapter.getChapterList",
             "chapter" => "BookChapter.getChapter",
             "chapterSearch" => "BookChapter.search",
