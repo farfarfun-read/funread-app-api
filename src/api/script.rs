@@ -467,8 +467,8 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
         r#"["https://example.org/%E9%9B%AA+A/next?p=3"]"#
     );
     for charset in ["gbk", "gb2312", "GB18030"] {
-        let template = r#"/s?q={{key}}, {"charset":"CHARSET","body":"q={{key}}"}"#
-            .replace("CHARSET", charset);
+        let template =
+            r#"/s?q={{key}}, {"charset":"CHARSET","body":"q={{key}}"}"#.replace("CHARSET", charset);
         let expected = template.replace("{{key}}", "%D1%A9+A");
         let output = evaluate(&template, true);
         let urls: Vec<String> = serde_json::from_str(&output).unwrap();
