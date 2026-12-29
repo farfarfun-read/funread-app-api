@@ -2,7 +2,7 @@ use super::{Result, Store, arguments};
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,13 +241,32 @@ impl Store {
                 params![url, book.origin, old, kind],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, usize>(1)?)))
                 .optional()?.ok_or("书籍已变更，请重新打开")?;
+            let by_url: HashMap<_, _> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, chapter)| (chapter.url.as_str(), i))
+                .collect();
             let position = match saved.0 {
-                Some(key) => entries
-                    .iter()
-                    .position(|row| row.url == key)
+                Some(key) => *by_url
+                    .get(key.as_str())
                     .ok_or("新目录没有当前阅读章节，已保留原目录")?,
                 None => saved.1.min(entries.len() - 1),
             };
+            // A new chapter at the front of a reversed directory shifts every bookmark.
+            let mut marks = self.db.prepare_cached(
+                "SELECT m.time,c.url FROM books b JOIN bookmarks m ON b.name=m.bookName AND b.author=m.bookAuthor
+                 JOIN chapters c ON c.bookUrl=b.bookUrl AND c.[index]=m.chapterIndex WHERE b.bookUrl=?",
+            )?;
+            let saved_marks = marks
+                .query_map([url], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (stamp, key) in saved_marks {
+                let i = *by_url.get(key.as_str()).ok_or("新目录缺少书签章节，已保留原目录")?;
+                self.db.execute(
+                    "UPDATE bookmarks SET chapterIndex=?,chapterName=? WHERE time=?",
+                    params![i, entries[i].title, stamp],
+                )?;
+            }
             self.db.execute(
                 "UPDATE books SET type=type & ~16,lastCheckTime=?2,latestChapterTime=CASE WHEN latestChapterTitle IS NOT ?3 THEN ?2 ELSE latestChapterTime END,
                 latestChapterTitle=?3,lastCheckCount=max(0,?4-totalChapterNum),totalChapterNum=?4,durChapterIndex=?5,
@@ -303,6 +322,35 @@ impl Store {
         self.cleanup_media(url)?;
         Ok(entries.len())
     }
+}
+
+#[test]
+fn reversed_online_refresh_remaps_progress_and_bookmarks_by_url() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let add = json!([false,false,7,[{"bookSourceUrl":"s","bookSourceName":"源"}]]);
+    db.application("importSources", &serde_json::to_vec(&add)?)?;
+    let book = json!({"bookUrl":"url","tocUrl":"toc","origin":"s","name":"n","author":"a"});
+    let row = |key: &str| json!({"title":key,"url":key,"vip":false,"volume":false,"pay":false});
+    let create = json!([book, [row("a"), row("b")], 7, null, 8]);
+    db.application("onlineBook", &serde_json::to_vec(&create)?)?;
+    db.application("addBookmark", br#"["url",1,"b",13,"text","note",50]"#)?;
+    let reverse = br#"{"book":["url","s","n","a"],"revision":8,"anchor":[1,"b"],"reversed":true}"#;
+    db.application("reverseToc", reverse)?;
+    let update = json!([book, [row("a"), row("c")], 7, 8, 9]);
+    assert!(
+        db.application("onlineBook", &serde_json::to_vec(&update)?)
+            .is_err()
+    );
+    let update = json!([book, [row("a"), row("b"), row("c")], 7, 8, 9]);
+    db.application("onlineBook", &serde_json::to_vec(&update)?)?;
+    let state: (i32, i32, i32, String) = db.db.query_row(
+        "SELECT durChapterIndex,chapterIndex,chapterPos,latestChapterTitle FROM books,bookmarks",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(state, (2, 1, 13, "a".to_owned()));
+    Ok(())
 }
 
 #[test]
