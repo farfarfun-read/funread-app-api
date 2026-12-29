@@ -1,8 +1,65 @@
 use super::{Result, Store, bookshelf};
-use crate::api::{books, progress};
+use crate::api::{books, chapters, progress};
 use rusqlite::params;
 
 impl Store {
+    pub(super) fn book_simulation(&self, args: &[u8]) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Form {
+            book: [String; 4],
+            config: Option<String>,
+            enabled: bool,
+            date: bookshelf::Day,
+            start: Option<i32>,
+            daily: Option<i32>,
+        }
+        let Form {
+            book: [url, origin, name, author],
+            config,
+            enabled,
+            date: (year, month, day),
+            start,
+            daily,
+        } = serde_json::from_slice(args)?;
+        if !(1..=9999).contains(&year)
+            || !(1..=12).contains(&month)
+            || !(1..=chapters::month_length(year, month)).contains(&day)
+            || [start, daily]
+                .into_iter()
+                .flatten()
+                .any(|n| !(0..=99999).contains(&n))
+        {
+            return Err("模拟追读日期或章数无效".into());
+        }
+        let (kind, total) = self.db.query_row(
+            "SELECT type,totalChapterNum FROM books WHERE bookUrl=? AND readConfig IS ?",
+            params![url, config],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let [first, count] =
+            chapters::chapter_options(true, start.unwrap_or(-1), daily.unwrap_or(-1), total);
+        let changed = self.db.execute(
+            &self.catalog.queries["Book.setSimulation"],
+            params![
+                url,
+                origin,
+                name,
+                author,
+                books::is_local(kind, &origin),
+                first,
+                count,
+                year,
+                month,
+                day,
+                enabled.to_string()
+            ],
+        )?;
+        if changed != 1 {
+            return Err("书籍已变更，请重新打开".into());
+        }
+        Ok(changed)
+    }
+
     pub(super) fn pending_progress(&self, args: &[u8]) -> Result<Vec<u8>> {
         let files: Vec<(String, i64)> = serde_json::from_slice(args)?;
         let newer = progress::downloads(
@@ -131,6 +188,42 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn simulation_checks_book_date_and_fields_and_keeps_other_options() -> Result<()> {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        db.db.execute(
+            r#"INSERT INTO books(bookUrl,name,totalChapterNum,readConfig)
+               VALUES('b','book',19,'{"pageAnim":2}')"#,
+            [],
+        )?;
+        let mut input = json!({
+            "book":["b","loc_book","book",""],"config":"{\"pageAnim\":2}",
+            "enabled":true,"date":[2025,2,29],"daily":null,"start":null
+        });
+        let save = |db: &mut Store, data: &Value| {
+            db.application("bookSimulation", data.to_string().as_bytes())
+        };
+        assert!(save(&mut db, &input).is_err());
+        input["date"] = json!([2024, 2, 29]);
+        input["daily"] = json!(100000);
+        assert!(save(&mut db, &input).is_err());
+        input["daily"] = Value::Null;
+        input["book"][2] = json!("stale");
+        assert!(save(&mut db, &input).is_err());
+        input["book"][2] = json!("book");
+        save(&mut db, &input)?;
+        assert!(save(&mut db, &input).is_err());
+        let config: String = db
+            .db
+            .query_row("SELECT readConfig FROM books", [], |row| row.get(0))?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&config)?,
+            json!({"pageAnim":2,"readSimulating":true,"startChapter":0,"dailyChapters":19,
+                "startDate":{"year":2024,"month":2,"day":29}})
+        );
+        Ok(())
+    }
 
     #[test]
     fn reader_settings_merge_only_owned_fields_and_reject_stale_engines() -> Result<()> {

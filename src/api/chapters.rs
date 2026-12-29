@@ -142,7 +142,7 @@ pub fn cache_retry(stopped: bool, cancelled: bool, failures: i32) -> bool {
     !stopped && (cancelled || failures < 3)
 }
 
-fn month_length(year: i32, month: i32) -> i32 {
+pub(super) fn month_length(year: i32, month: i32) -> i32 {
     match month {
         2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
         2 => 28,

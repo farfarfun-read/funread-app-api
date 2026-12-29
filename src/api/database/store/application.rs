@@ -164,6 +164,7 @@ impl Store {
                 self.reindex_text(&serde_json::to_vec(&(url, key, rule))?, false)?
             }
             "editChapter" => self.edit_chapter(input)?,
+            "bookSimulation" => self.book_simulation(input)?,
             "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" => {
                 let (url, origin, config, value): (String, String, Option<String>, Value) =
                     serde_json::from_slice(input)?;
