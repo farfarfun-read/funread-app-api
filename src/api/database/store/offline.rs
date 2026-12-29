@@ -175,26 +175,36 @@ impl Store {
     pub(super) fn remove_chapter_edits(&self, url: &str) -> Result<()> {
         self.db.execute(
             "DELETE FROM caches WHERE substr(key,1,length(?1))=?1 OR substr(key,1,length(?2))=?2",
-            [format!("edit:{}", prefix(url)), format!("nr:{}", prefix(url))],
+            [
+                format!("edit:{}", prefix(url)),
+                format!("nr:{}", prefix(url)),
+            ],
         )?;
         Ok(())
     }
 
     pub(crate) fn keep_title(&self, url: &str, key: &str) -> Result<bool> {
-        Ok(self.db.prepare_cached("SELECT 1 FROM caches WHERE key=?")?
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM caches WHERE key=?")?
             .exists([format!("nr:{}{}", prefix(url), key)])?)
     }
 
     pub(super) fn set_keep_title(&self, input: &[u8]) -> Result<usize> {
         let (url, index, key, keep): (String, i32, String, bool) = serde_json::from_slice(input)?;
-        if !self.db.prepare_cached(
-            "SELECT 1 FROM chapters WHERE bookUrl=? AND [index]=? AND url=?",
-        )?.exists(params![url, index, key])? {
+        if !self
+            .db
+            .prepare_cached("SELECT 1 FROM chapters WHERE bookUrl=? AND [index]=? AND url=?")?
+            .exists(params![url, index, key])?
+        {
             return Err("章节已变更".into());
         }
         let id = format!("nr:{}{}", prefix(&url), key);
         Ok(if keep {
-            self.db.execute("INSERT OR REPLACE INTO caches(key,value,deadline) VALUES(?,'1',0)", [id])?
+            self.db.execute(
+                "INSERT OR REPLACE INTO caches(key,value,deadline) VALUES(?,'1',0)",
+                [id],
+            )?
         } else {
             self.db.execute("DELETE FROM caches WHERE key=?", [id])?
         })
@@ -375,7 +385,11 @@ fn deleting_one_book_keeps_prefixed_books_and_nonreader_cache() -> Result<()> {
             .is_err()
     );
     store.application("saveDownloadRange", br#"["a%","x","x"]"#)?;
-    assert!(store.application("keepTitle", br#"["a%",0,"missing",true]"#).is_err());
+    assert!(
+        store
+            .application("keepTitle", br#"["a%",0,"missing",true]"#)
+            .is_err()
+    );
     store.application("keepTitle", br#"["a%",0,"x",true]"#)?;
     assert!(store.keep_title(urls[0], "x")?);
     assert!(!store.keep_title(urls[1], "x")?);

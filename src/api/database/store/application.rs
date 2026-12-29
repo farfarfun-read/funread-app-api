@@ -177,7 +177,14 @@ impl Store {
                     }
                     "bookReflow" if value.is_boolean() => "reSegment",
                     "bookReplace" if value.is_boolean() => "useReplaceRule",
-                    "bookImageStyle" if matches!(value.as_str(), Some("DEFAULT" | "TEXT" | "FULL" | "SINGLE")) => "imageStyle",
+                    "bookImageStyle"
+                        if matches!(
+                            value.as_str(),
+                            Some("DEFAULT" | "TEXT" | "FULL" | "SINGLE")
+                        ) =>
+                    {
+                        "imageStyle"
+                    }
                     "bookAnimation" if value.is_null() || matches!(value.as_i64(), Some(0..=4)) => {
                         "pageAnim"
                     }
@@ -842,7 +849,9 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
     let style = |value: &str| serde_json::to_vec(&("a", "b", config.to_string(), value));
     assert!(db.application("bookImageStyle", &style("OTHER")?).is_err());
     db.application("bookImageStyle", &style("SINGLE")?)?;
-    let saved: String = db.db.query_row("SELECT readConfig FROM books", [], |row| row.get(0))?;
+    let saved: String = db
+        .db
+        .query_row("SELECT readConfig FROM books", [], |row| row.get(0))?;
     assert_eq!(
         serde_json::from_str::<Value>(&saved)?,
         serde_json::json!({"useReplaceRule":false,"reSegment":true,"imageStyle":"SINGLE","pageAnim":0})

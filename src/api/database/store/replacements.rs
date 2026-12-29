@@ -209,7 +209,12 @@ impl Store {
             }
             let title: Vec<_> = title.encode_utf16().collect();
             let end = funread_app_core::content::duplicate_title(
-                &units, &name, &title, flexible, true, character_type,
+                &units,
+                &name,
+                &title,
+                flexible,
+                true,
+                character_type,
             )?;
             if end > 0 && (end as usize) < units.len() {
                 return Some(end as usize);
@@ -429,7 +434,10 @@ fn title_offset_matches_the_book_prefix_and_keeps_search_positions() {
     let offset = Store::title_offset(text, "雪😀", "第 1章", "第一章").unwrap();
     let units: Vec<_> = text.encode_utf16().collect();
     assert_eq!(String::from_utf16(&units[offset..]).unwrap(), "正文");
-    assert_eq!(Store::title_offset("第一章\n雪", "书", "01", "第一章"), Some(4));
+    assert_eq!(
+        Store::title_offset("第一章\n雪", "书", "01", "第一章"),
+        Some(4)
+    );
     assert_eq!(Store::title_offset("序言", "书", "序言", "序言"), None);
     assert_eq!(Store::title_offset("一场雪", "书", "", "第 1 章"), None);
 }

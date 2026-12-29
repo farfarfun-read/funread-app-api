@@ -307,7 +307,8 @@ pub(crate) fn library(input: &[u8]) -> String {
                 #[serde(default)] String,
                 #[serde(default)] Option<(String, String)>,
             );
-            let Filter(url, name, origin, title, text, chapter, heading) = serde_json::from_str(args.get())?;
+            let Filter(url, name, origin, title, text, chapter, heading) =
+                serde_json::from_str(args.get())?;
             let filter = committed(id)?
                 .get(&id)
                 .ok_or("书库已关闭")?
@@ -317,10 +318,18 @@ pub(crate) fn library(input: &[u8]) -> String {
                 let result = filter(body, Some(&chapter))?;
                 if let Some((key, display)) = heading {
                     let mut offset = Store::title_offset(&result.0, &name, &chapter, &display);
-                    if offset.is_some() && committed(id)?.get(&id).ok_or("书库已关闭")?.keep_title(&url, &key)? {
+                    if offset.is_some()
+                        && committed(id)?
+                            .get(&id)
+                            .ok_or("书库已关闭")?
+                            .keep_title(&url, &key)?
+                    {
                         offset = Some(0);
                     }
-                    return Ok(format!("[{},[]]", serde_json::to_string(&(result.0, result.1, offset))?));
+                    return Ok(format!(
+                        "[{},[]]",
+                        serde_json::to_string(&(result.0, result.1, offset))?
+                    ));
                 }
                 return Ok(format!("[{},[]]", serde_json::to_string(&result)?));
             }
