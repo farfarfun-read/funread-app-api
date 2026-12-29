@@ -573,7 +573,11 @@ fn epub_part(page: &str, start: &str, stop: &str, tags: i64) -> Result<String> {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => tags & 2 != 0,
             _ => false,
         };
-        if skip || node.attribute("style").is_some_and(|s| s.contains("display:none")) {
+        if skip
+            || node
+                .attribute("style")
+                .is_some_and(|s| s.contains("display:none"))
+        {
             if from < range.start {
                 visible.push_str(&page[from..range.start]);
             }
@@ -708,11 +712,15 @@ fn epub_fragment_filters_titles_and_pronunciation_before_collecting_images() -> 
         <ruby>山<rp>（</rp><rt>shān</rt><rp>）</rp></ruby>😀<img src="b.png"/>
         <div style="display:none">隐藏</div><h1 id="b">下一章</h1></body></html>"#;
     let part = epub_part(page, "a", "b", 6)?;
-    assert_eq!(markup(&part)?.trim(), "山😀");
+    let text = markup(&part)?;
+    assert_eq!(text.trim(), "山😀");
     let mut images = Illustrations::default();
     collect_images("OPS/p.xhtml", &part, 0, &mut images);
     assert_eq!(images.names, ["OPS/b.png"]);
-    assert_eq!(illustration_offsets(&part, &images.starts, &markup(&part)?), Some(vec![3]));
+    assert_eq!(
+        illustration_offsets(&part, &images.starts, &text),
+        Some(vec![text.trim_end().encode_utf16().count()])
+    );
     assert!(epub_part(page, "a", "b", 2)?.contains("shān"));
     assert!(epub_part(page, "a", "b", 4)?.contains("标题"));
     assert!(epub_part(page, "b", "a", 0).is_err());

@@ -182,7 +182,8 @@ impl Store {
                         let tag @ (2 | 4) = value.as_i64().unwrap_or(0) else {
                             return Err("不支持的 EPUB 标签".into());
                         };
-                        let current: Value = serde_json::from_str(config.as_deref().unwrap_or("{}"))?;
+                        let current: Value =
+                            serde_json::from_str(config.as_deref().unwrap_or("{}"))?;
                         value = Value::from(current["delTag"].as_i64().unwrap_or(0) ^ tag);
                         "delTag"
                     }
