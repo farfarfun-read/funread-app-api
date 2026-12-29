@@ -1053,13 +1053,31 @@ impl Store {
         key: &str,
     ) -> Result<impl FnOnce() -> Result<ChapterPage> + use<>> {
         let step = if self.reversed_toc(&url)? { -1 } else { 1 };
-        let (href,next,from,to,volume,physical):(String,String,Option<u64>,Option<u64>,bool,usize)=self.db.query_row(
+        let (href, next, from, to, volume, physical): (
+            String,
+            String,
+            Option<u64>,
+            Option<u64>,
+            bool,
+            usize,
+        ) = self.db.query_row(
             "SELECT coalesce(c.resourceUrl,''),coalesce(n.resourceUrl,''),c.start,c.end,c.isVolume,
              CASE WHEN ?4=-1 THEN b.totalChapterNum-1-c.[index] ELSE c.[index] END
              FROM chapters c JOIN books b ON c.bookUrl=b.bookUrl
              LEFT JOIN chapters n ON n.bookUrl=c.bookUrl AND n.[index]=c.[index]+?4
              WHERE b.bookUrl=?1 AND b.origin='loc_book' AND c.[index]=?2 AND c.url=?3",
-            params![url,index,key,step], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+            params![url, index, key, step],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
         self.managed(&url)?;
         let edit = self.chapter_edit(&url, index, key)?;
         Ok(move || {
@@ -1086,9 +1104,7 @@ impl Store {
                     }
                     body
                 }
-                "umd" => Umd::read(file)?
-                    .chapter(physical)
-                    .ok_or("UMD 正文缺失")?,
+                "umd" => Umd::read(file)?.chapter(physical).ok_or("UMD 正文缺失")?,
                 "epub" => {
                     let body = epub_body(
                         Epub::open(file).ok_or("EPUB 文件无效")?,
@@ -1181,6 +1197,12 @@ fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> 
 
 #[test]
 fn manual_txt_rule_moves_bookmarks_and_progress_without_rewriting_text() -> Result<()> {
+    check_txt_rule(false)?;
+    check_txt_rule(true)
+}
+
+#[cfg(test)]
+fn check_txt_rule(reversed: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let file = root.path().join("funread.db");
     let mut store = Store::open(file.to_str().unwrap(), true, "zh_CN", str::cmp)?;
@@ -1198,29 +1220,33 @@ fn manual_txt_rule_moves_bookmarks_and_progress_without_rewriting_text() -> Resu
     )?;
     let args = |rule: &str| serde_json::to_vec(&(url, format!("{url}#1"), rule));
     assert!(store.application("reindexText", &args("^未命中")?).is_err());
-    store.db.execute(
-        "UPDATE books SET readConfig='{\"reverseToc\":true}'",
-        [],
-    )?;
-    store.reverse_entries(url)?;
-    let read = store.chapter_file(url.into(), 1, &format!("{url}#0"))?;
-    assert_eq!(read()?.0, first);
+    if reversed {
+        store
+            .db
+            .execute("UPDATE books SET readConfig='{\"reverseToc\":true}'", [])?;
+        let last = store.reverse_entries(url)? as i32 - 1;
+        let read = store.chapter_file(url.into(), last, &format!("{url}#0"))?;
+        assert_eq!(read()?.0, first);
+    }
     store.application("reindexText", &args("^第一章|^尾声")?)?;
-    assert!(store.reversed_toc(url)?);
-    let title: String = store.db.query_row(
-        "SELECT title FROM chapters WHERE [index]=0",
-        [],
-        |r| r.get(0),
-    )?;
-    assert_eq!(title, "尾声");
-    store.reverse_entries(url)?;
+    assert_eq!(store.reversed_toc(url)?, reversed);
+    if reversed {
+        let title: String =
+            store
+                .db
+                .query_row("SELECT title FROM chapters WHERE [index]=0", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(title, "尾声");
+    }
     let offset = first.encode_utf16().count();
     let saved: (usize, usize, usize, usize) = store.db.query_row(
         "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    assert_eq!(saved, (0, offset + 2, 0, offset + 3));
+    let index = usize::from(reversed);
+    assert_eq!(saved, (index, offset + 2, index, offset + 3));
     assert!(store.application("reindexText", &args("^第二章")?).is_err());
     assert_eq!(fs::read_to_string(path)?, text);
     Ok(())
