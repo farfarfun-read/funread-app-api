@@ -47,6 +47,9 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
                         | "appTtsEngine"
                         | "exportCharset"
                         | "bookExportFileName"
+                        | "episodeExportFileName"
+                        | "searchGroup"
+                        | "searchScope"
                 ) =>
             {
                 Value::from(node.text().unwrap_or_default())
@@ -56,6 +59,26 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
         values.insert(name.to_owned(), value);
     }
     Ok(Value::Object(values))
+}
+
+#[test]
+fn android_source_and_export_preferences() -> Result<()> {
+    let xml = r#"<map>
+        <string name="searchGroup">仙侠</string>
+        <string name="searchScope">仙侠,历史</string>
+        <boolean name="changeSourceLoadToc" value="true"/>
+        <int name="system_typefaces" value="2"/>
+        <string name="episodeExportFileName">书名-分卷</string>
+        <string name="fontFolder">content://private</string>
+    </map>"#;
+    assert_eq!(
+        preferences(xml.as_bytes())?,
+        serde_json::json!({
+            "searchGroup":"仙侠", "searchScope":"仙侠,历史",
+            "changeSourceLoadToc":true, "system_typefaces":2, "episodeExportFileName":"书名-分卷"
+        })
+    );
+    Ok(())
 }
 
 fn column(field: &Value, record: &Value) -> Result<Value> {
