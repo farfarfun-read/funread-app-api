@@ -89,6 +89,19 @@ impl Store {
                 "previewProgress" => self.remote_progress(input, true)?,
                 "cachedPages" => self.cached_pages(input)?,
                 "pictureChapters" => self.picture_chapters(input)?,
+                "sourceChapter" => {
+                    let (index, total, title, titles): (i32, i32, String, Vec<String>) =
+                        serde_json::from_slice(input)?;
+                    let selected = crate::api::chapters::source_chapter(
+                        index, total, &title, &titles, false,
+                    )
+                    .ok_or("目录为空")?;
+                    serde_json::to_vec(&selected)?
+                }
+                "hasChapterEdits" => {
+                    let (url,): (String,) = serde_json::from_slice(input)?;
+                    serde_json::to_vec(&self.has_chapter_edits(&url)?)?
+                }
                 "sourceVariable" => {
                     let (url,): (String,) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.source_variable(&url)?)?

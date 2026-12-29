@@ -172,6 +172,13 @@ impl Store {
         }
     }
 
+    pub(super) fn has_chapter_edits(&self, url: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM caches WHERE substr(key,1,length(?1))=?1")?
+            .exists([format!("edit:{}", prefix(url))])?)
+    }
+
     pub(super) fn remove_chapter_edits(&self, url: &str) -> Result<()> {
         self.db.execute(
             "DELETE FROM caches WHERE substr(key,1,length(?1))=?1 OR substr(key,1,length(?2))=?2",

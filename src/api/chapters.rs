@@ -498,6 +498,51 @@ pub fn match_chapter(
     }
 }
 
+// BookHelp.getDurChapter compares nearby titles before falling back to the old index.
+pub(crate) fn source_chapter(
+    index: i32,
+    total: i32,
+    title: &str,
+    titles: &[impl AsRef<str>],
+    bookmark: bool,
+) -> Option<usize> {
+    if titles.is_empty() {
+        return None;
+    }
+    if bookmark
+        && let Some((i, _)) = titles
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.as_ref().trim() == title.trim())
+            .min_by_key(|(i, _)| i.abs_diff(index.max(0) as usize))
+    {
+        return Some(i);
+    }
+    let [start, count, fallback] =
+        chapter_window(index, total, i32::try_from(titles.len()).ok()?);
+    if count < 0 && !bookmark {
+        return Some(0);
+    }
+    let parse = |name: &str| {
+        chapter_title(&name.encode_utf16().collect::<Vec<_>>(), true, false, true, |c| {
+            Some((0, -1, c.is_alphanumeric()))
+        })
+    };
+    let (number, old) = parse(title)?;
+    let mut numbers = vec![number];
+    let mut names = Vec::new();
+    // Bookmarks at the beginning may move when a source includes a preface.
+    let count = if count < 0 { 11 } else { count };
+    for name in titles.iter().skip(start as usize).take(count as usize) {
+        let (number, cleaned) = parse(name.as_ref())?;
+        numbers.push(number);
+        names.push(cleaned);
+    }
+    let fallback = if bookmark { -1 } else { fallback };
+    let selected = match_chapter(&old, &names, &numbers, start, fallback);
+    usize::try_from(selected).ok().filter(|&i| i < titles.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +712,18 @@ mod tests {
         assert_eq!(match_chapter(&[1, 2], &names, &numbers, 3, 8), 3);
         assert_eq!(match_chapter(&[], &names, &numbers, 3, 8), 5);
         assert_eq!(match_chapter(&[], &names, &[1, 4, 7, 10], 3, 8), 8);
+    }
+
+    #[test]
+    fn source_chapter_matches_titles_numbers_and_only_falls_back_for_reading() {
+        let toc = ["前言", "第一章 春雨", "第２章 渡口【修订】", "第三章 信"];
+        let select = |name, mark| source_chapter(1, 3, name, &toc, mark);
+        assert_eq!(select("第三章 渡口", false), Some(2));
+        assert_eq!(select("第贰回 河岸", false), Some(2));
+        assert_eq!(select("第十章 归来", false), Some(1));
+        assert_eq!(select("第十章 归来", true), None);
+        assert_eq!(source_chapter(0, 0, "第1章 春雨", &toc, true), Some(1));
+        assert_eq!(source_chapter(0, 0, "第1章 春雨", &toc, false), Some(0));
+        assert_eq!(source_chapter(90, 0, "", &toc, false), Some(3));
     }
 }
