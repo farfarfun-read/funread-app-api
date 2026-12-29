@@ -230,10 +230,10 @@ impl Store {
             }
             "finishPreview" => {
                 let (url, origin, name, author, revision, keep): (
-                    &str,
-                    &str,
-                    &str,
-                    &str,
+                    String,
+                    String,
+                    String,
+                    String,
                     i64,
                     bool,
                 ) = serde_json::from_slice(input)?;
@@ -247,14 +247,14 @@ impl Store {
                         "{sql} WHERE bookUrl=? AND origin=? AND name=? AND author=?
                         AND lastCheckTime=? AND (type & 1024)!=0 AND (type & 256)=0"
                     ),
-                    (url, origin, name, author, revision),
+                    (&url, origin, name, author, revision),
                 )?;
                 if count != 1 {
                     return Err("试读书籍已变更".into());
                 }
                 if !keep {
-                    self.clear_text(url)?;
-                    self.remove_chapter_edits(url)?;
+                    self.clear_text(&url)?;
+                    self.remove_chapter_edits(&url)?;
                 }
                 count
             }
@@ -543,12 +543,12 @@ impl Store {
             }
             "saveBookVariable" => {
                 let (url, origin, name, author, old, value): (
-                    &str,
-                    &str,
-                    &str,
-                    &str,
-                    Option<&str>,
-                    &str,
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
                 ) = serde_json::from_slice(input)?;
                 if value.len() > 1024 * 1024 {
                     return Err("书籍变量过大".into());

@@ -352,11 +352,11 @@ fn preview_is_hidden_and_only_the_same_unsaved_revision_can_be_discarded() -> Re
     let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
     let source = json!([false,false,7,[{"bookSourceUrl":"http://lan","bookSourceName":"源"}]]);
     db.application("importSources", &serde_json::to_vec(&source)?)?;
-    let book = json!({"bookUrl":"b","tocUrl":"list","origin":"http://lan","name":"书","author":"甲","kind":"小说","wordCount":"12万"});
+    let book = json!({"bookUrl":"b","tocUrl":"list","origin":"http://lan","name":"书\"名","author":"甲","kind":"小说","wordCount":"12万"});
     let chapter = json!({"title":"第一章","url":"c","vip":false,"volume":false,"pay":false});
     let create = |time: i64| serde_json::to_vec(&json!([book, [chapter], 7, null, time]));
     let finish = |time: i64, keep: bool| {
-        serde_json::to_vec(&json!(["b", "http://lan", "书", "甲", time, keep]))
+        serde_json::to_vec(&json!(["b", "http://lan", "书\"名", "甲", time, keep]))
     };
     let empty = |result: String| {
         let rows: Value = serde_json::from_str(&result).unwrap();
