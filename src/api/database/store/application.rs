@@ -109,6 +109,10 @@ impl Store {
                     let (url, index, key): (String, i32, String) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.cached_text(&url, index, &key)?)?
                 }
+                "cachedChapter" => {
+                    let (url, index, key): (String, i32, String) = serde_json::from_slice(input)?;
+                    serde_json::to_vec(&self.cached_chapter(&url, index, &key)?)?
+                }
                 "settings" => {
                     let (page, sdk): (&str, i32) = serde_json::from_slice(input)?;
                     crate::api::preferences::layout(page, sdk)

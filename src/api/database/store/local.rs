@@ -588,7 +588,7 @@ fn epub_part(page: &str, start: &str, stop: &str, tags: i64) -> Result<String> {
     Ok(visible)
 }
 
-type ChapterPage = (String, Vec<String>, Vec<usize>);
+pub(super) type ChapterPage = (String, Vec<String>, Vec<usize>);
 
 #[derive(Default)]
 struct Illustrations {

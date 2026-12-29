@@ -211,18 +211,37 @@ impl Store {
     }
 
     pub(crate) fn cached_text(&self, url: &str, index: i32, key: &str) -> Result<Option<String>> {
+        Ok(self.cached_chapter(url, index, key)?.map(|page| page.0))
+    }
+
+    pub(super) fn cached_chapter(
+        &self,
+        url: &str,
+        index: i32,
+        key: &str,
+    ) -> Result<Option<super::local::ChapterPage>> {
         if let Some(text) = self.chapter_edit(url, index, key)? {
-            return Ok(Some(text));
+            return Ok(Some((text, Vec::new(), Vec::new())));
         }
-        Ok(self
+        let row = self
             .db
             .query_row(
-                "SELECT t.value FROM chapters c JOIN caches t ON t.key=?4 || c.url
+                "SELECT t.value, p.value FROM chapters c JOIN caches t ON t.key=?4 || c.url
+             LEFT JOIN caches p ON p.key='img:' || t.key
              WHERE c.bookUrl=?1 AND c.[index]=?2 AND c.url=?3",
                 params![url, index, key, prefix(url)],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        let Some((text, images)) = row else {
+            return Ok(None);
+        };
+        let (urls, anchors) = images
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Some((text, urls, anchors)))
     }
 
     pub(super) fn media_list(&self, input: &[u8]) -> Result<Vec<u8>> {
@@ -260,10 +279,40 @@ impl Store {
 
     pub(super) fn store_chapter(&self, action: &str, input: &[u8]) -> Result<usize> {
         let media = action == "cacheMedia";
-        let (url, index, key, origin, revision, body): (String, i32, String, String, i64, String) =
-            serde_json::from_slice(input)?;
-        if body.trim().is_empty() || body.len() > 32 << 20 {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            url: String,
+            index: i32,
+            key: String,
+            origin: String,
+            revision: i64,
+            body: String,
+            #[serde(default)]
+            pictures: (Vec<String>, Vec<usize>),
+        }
+        let Page { url, index, key, origin, revision, body, pictures } = serde_json::from_slice(input)?;
+        let (links, anchors) = &pictures;
+        if (body.trim().is_empty() && links.is_empty()) || body.len() > 32 << 20 {
             return Err("章节为空或过大".into());
+        }
+        if anchors.len() != links.len() || links.len() > 2048 || !anchors.is_sorted() || (media && !links.is_empty())
+            || links.iter().any(|link| {
+                link.len() > 8192 || !(link.starts_with("https://") || link.starts_with("http://"))
+            })
+        {
+            return Err("章节插图无效".into());
+        }
+        if !links.is_empty() {
+            let mut units = body.encode_utf16().peekable();
+            let mut at = 0;
+            for &anchor in anchors {
+                if units.by_ref().take(anchor - at).count() != anchor - at
+                    || matches!(units.peek(), Some(0xdc00..=0xdfff))
+                {
+                    return Err("章节插图位置无效".into());
+                }
+                at = anchor;
+            }
         }
         if media {
             let (id, count, audio): (String, usize, bool) = serde_json::from_str(&body)?;
@@ -280,8 +329,11 @@ impl Store {
             let first = if action == "refreshAll" { 0 } else { index };
             self.db.execute(
                 "DELETE FROM caches WHERE key IN
-                 (SELECT ?1 || url FROM chapters WHERE bookUrl=?2 AND [index]>=?3)",
-                params![prefix(&url), url, first],
+                 (SELECT ?1 || url FROM chapters WHERE bookUrl=?2 AND [index]>=?3
+                  UNION ALL SELECT 'img:' || ?1 || url FROM chapters WHERE bookUrl=?2 AND [index]>=?3
+                  UNION ALL SELECT ?4 || url FROM chapters WHERE bookUrl=?2 AND [index]>=?3
+                  AND EXISTS(SELECT 1 FROM caches WHERE key='img:' || ?1 || chapters.url))",
+                params![prefix(&url), url, first, media_prefix(&url)],
             )?;
         }
         let count=self.db.execute(
@@ -293,6 +345,21 @@ impl Store {
         if count != 1 {
             return Err("章节或来源已变更".into());
         }
+        if !media {
+            let id = format!("img:{}{}", prefix(&url), key);
+            if self.db.execute("DELETE FROM caches WHERE key=?", [&id])? != 0 {
+                self.db.execute(
+                    "DELETE FROM caches WHERE key=?",
+                    [format!("{}{}", media_prefix(&url), key)],
+                )?;
+            }
+            if !links.is_empty() {
+                self.db.execute(
+                    "INSERT INTO caches(key,value,deadline) VALUES(?,?,0)",
+                    params![id, serde_json::to_string(&pictures)?],
+                )?;
+            }
+        }
         Ok(count)
     }
 
@@ -301,7 +368,8 @@ impl Store {
             return Err("书籍地址不能为空".into());
         }
         Ok(self.db.execute(
-            "DELETE FROM caches WHERE substr(key,1,length(?1))=?1 OR substr(key,1,length(?2))=?2 OR key='downloadRange:'||?3",
+            "DELETE FROM caches WHERE substr(key,1,length(?1))=?1 OR substr(key,1,length(?2))=?2
+             OR substr(key,1,4+length(?1))='img:'||?1 OR key='downloadRange:'||?3",
             [prefix(url), media_prefix(url),url.to_owned()],
         )?)
     }
@@ -358,6 +426,41 @@ fn reverse_directory_keeps_identity_and_rolls_back_bad_bookmarks() -> Result<()>
     db.application("reverseToc", restore)?;
     assert!(!db.reversed_toc("b")?);
     assert_eq!(db.cached_text("b", 0, "a")?.as_deref(), Some("changed"));
+    Ok(())
+}
+
+#[test]
+fn illustrated_text_is_atomic_and_keeps_image_urls_out_of_plain_text() -> Result<()> {
+    let mut store = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    store.db.execute_batch(
+        "INSERT INTO book_sources(bookSourceUrl,bookSourceName,bookSourceType,lastUpdateTime,respondTime,weight)
+         VALUES('s','source',0,7,0,0);
+         INSERT INTO books(bookUrl,origin,name) VALUES('b','s','book');
+         INSERT INTO chapters(bookUrl,[index],url,baseUrl,title,isVolume,isVip,isPay)
+         VALUES('b',0,'c','','title',0,0,0)",
+    )?;
+    let link = "http://10.0.2.2/插图.png";
+    let page = |text: &str, at: usize| {
+        serde_json::to_vec(&("b", 0, "c", "s", 7, text, ([link], [at])))
+    };
+    store.application("cacheText", &page("山😀河", 3)?)?;
+    for at in [2, 5] {
+        assert!(store.application("refreshAll", &page("山😀河", at)?).is_err());
+    }
+    assert!(store.application("refreshAll", br#"["b",0,"c","s",6,"bad"]"#).is_err());
+    assert_eq!(store.cached_text("b", 0, "c")?.as_deref(), Some("山😀河"));
+    let expected = ("山😀河".into(), vec![link.to_owned()], vec![3]);
+    assert_eq!(store.cached_chapter("b", 0, "c")?.unwrap(), expected);
+    store.application("editChapter", br#"["b",0,"c",null,"edited",null]"#)?;
+    assert!(store.cached_chapter("b", 0, "c")?.unwrap().1.is_empty());
+    store.application("editChapter", br#"["b",0,"c","edited",null,null]"#)?;
+    assert_eq!(store.cached_chapter("b", 0, "c")?.unwrap(), expected);
+    store.application("cacheText", br#"["b",0,"c","s",7,"plain"]"#)?;
+    assert!(store.cached_chapter("b", 0, "c")?.unwrap().1.is_empty());
+    store.application("cacheText", &page("", 0)?)?;
+    assert_eq!(store.cached_chapter("b", 0, "c")?.unwrap().2, [0]);
+    store.application("clearText", br#"["b"]"#)?;
+    assert!(!store.db.prepare("SELECT 1 FROM caches")?.exists([])?);
     Ok(())
 }
 
