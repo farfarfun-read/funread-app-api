@@ -252,6 +252,20 @@ fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
 }
 
 fn resolve(ctx: &Ctx<'_>, request: &Request<'_>) -> Option<String> {
+    // AnalyzeUrl uses the rule's charset for query parameters and form fields.
+    static OPTIONS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r",\s*\{").unwrap());
+    let charset = OPTIONS
+        .find(&request.script)
+        .and_then(|m| {
+            let options = &request.script[m.end() - 1..];
+            serde_json::from_str::<serde_json::Value>(options).ok()
+        })
+        .and_then(|options| {
+            let name = options["charset"].as_str()?;
+            encoding_rs::Encoding::for_label(name.as_bytes())
+        })
+        .unwrap_or(encoding_rs::UTF_8);
     let evaluate = |code: &[u16], result: Option<&[u16]>| {
         let script = String::from_utf16(code).ok()?;
         ctx.globals()
@@ -259,7 +273,11 @@ fn resolve(ctx: &Ctx<'_>, request: &Request<'_>) -> Option<String> {
             .ok()?;
         if script.trim() == "key" {
             let key: String = ctx.globals().get("key").ok()?;
-            let encoded = encoding::encode(key.as_bytes(), Encoding::Form);
+            let (bytes, _, errors) = charset.encode(&key);
+            if errors {
+                return None;
+            }
+            let encoded = encoding::encode(&bytes, Encoding::Form);
             return Some(encoded.into_iter().map(u16::from).collect());
         }
         let raw: Value = ctx.eval(script).ok()?;
@@ -448,5 +466,13 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
         ),
         r#"["https://example.org/%E9%9B%AA+A/next?p=3"]"#
     );
+    for charset in ["gbk", "gb2312", "GB18030"] {
+        let template = r#"/s?q={{key}}, {"charset":"CHARSET","body":"q={{key}}"}"#
+            .replace("CHARSET", charset);
+        let expected = template.replace("{{key}}", "%D1%A9+A");
+        let output = evaluate(&template, true);
+        let urls: Vec<String> = serde_json::from_str(&output).unwrap();
+        assert_eq!(urls, [expected]);
+    }
     assert_eq!(evaluate("throw new Error('bad source')", false), "[]");
 }
