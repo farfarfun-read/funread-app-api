@@ -831,7 +831,11 @@ impl Store {
                         (charset, dir.toc_rule.unwrap_or_default(), &url),
                     )?;
                 }
-                store.insert_entries(&url, &dir.chapters, false)
+                store.insert_entries(&url, &dir.chapters, false)?;
+                if store.reversed_toc(&url)? {
+                    store.reverse_entries(&url)?;
+                }
+                Ok(())
             };
             let saved = write();
             let changes = store.end(saved.is_ok())?;
@@ -873,6 +877,11 @@ impl Store {
         self.managed(&url)?;
         if !url.ends_with(".txt") || value.is_empty() || value.len() > 8192 {
             return Err("请选择有效的 TXT 编码或目录规则".into());
+        }
+        // TXT offsets are in file order. Restore the requested order within the same transaction.
+        let reversed = self.reversed_toc(&url)?;
+        if reversed {
+            self.reverse_entries(&url)?;
         }
         let db = &self.db;
         let split: bool = db.query_row(
@@ -1006,6 +1015,9 @@ impl Store {
                 url
             ],
         )?;
+        if reversed {
+            self.reverse_entries(&url)?;
+        }
         Ok(chapters.len())
     }
 
@@ -1040,12 +1052,14 @@ impl Store {
         index: i32,
         key: &str,
     ) -> Result<impl FnOnce() -> Result<ChapterPage> + use<>> {
-        let (href,next,from,to,volume):(String,String,Option<u64>,Option<u64>,bool)=self.db.query_row(
-            "SELECT coalesce(c.resourceUrl,''),coalesce(n.resourceUrl,''),c.start,c.end,c.isVolume
+        let step = if self.reversed_toc(&url)? { -1 } else { 1 };
+        let (href,next,from,to,volume,physical):(String,String,Option<u64>,Option<u64>,bool,usize)=self.db.query_row(
+            "SELECT coalesce(c.resourceUrl,''),coalesce(n.resourceUrl,''),c.start,c.end,c.isVolume,
+             CASE WHEN ?4=-1 THEN b.totalChapterNum-1-c.[index] ELSE c.[index] END
              FROM chapters c JOIN books b ON c.bookUrl=b.bookUrl
-             LEFT JOIN chapters n ON n.bookUrl=c.bookUrl AND n.[index]=c.[index]+1
+             LEFT JOIN chapters n ON n.bookUrl=c.bookUrl AND n.[index]=c.[index]+?4
              WHERE b.bookUrl=?1 AND b.origin='loc_book' AND c.[index]=?2 AND c.url=?3",
-            params![url,index,key], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+            params![url,index,key,step], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
         self.managed(&url)?;
         let edit = self.chapter_edit(&url, index, key)?;
         Ok(move || {
@@ -1073,7 +1087,7 @@ impl Store {
                     body
                 }
                 "umd" => Umd::read(file)?
-                    .chapter(index.try_into()?)
+                    .chapter(physical)
                     .ok_or("UMD 正文缺失")?,
                 "epub" => {
                     let body = epub_body(
@@ -1184,7 +1198,22 @@ fn manual_txt_rule_moves_bookmarks_and_progress_without_rewriting_text() -> Resu
     )?;
     let args = |rule: &str| serde_json::to_vec(&(url, format!("{url}#1"), rule));
     assert!(store.application("reindexText", &args("^未命中")?).is_err());
+    store.db.execute(
+        "UPDATE books SET readConfig='{\"reverseToc\":true}'",
+        [],
+    )?;
+    store.reverse_entries(url)?;
+    let read = store.chapter_file(url.into(), 1, &format!("{url}#0"))?;
+    assert_eq!(read()?.0, first);
     store.application("reindexText", &args("^第一章|^尾声")?)?;
+    assert!(store.reversed_toc(url)?);
+    let title: String = store.db.query_row(
+        "SELECT title FROM chapters WHERE [index]=0",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(title, "尾声");
+    store.reverse_entries(url)?;
     let offset = first.encode_utf16().count();
     let saved: (usize, usize, usize, usize) = store.db.query_row(
         "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",

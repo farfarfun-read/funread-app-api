@@ -12,6 +12,90 @@ fn media_prefix(url: &str) -> String {
 }
 
 impl Store {
+    pub(super) fn reversed_toc(&self, url: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT CASE WHEN json_valid(readConfig) THEN
+             coalesce(json_extract(readConfig,'$.reverseToc'),0) ELSE 0 END
+             FROM books WHERE bookUrl=?",
+            [url],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(super) fn reverse_toc(&self, input: &[u8]) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Request {
+            book: [String; 4],
+            revision: i64,
+            anchor: (usize, String),
+            reversed: bool,
+        }
+        let Request {
+            book: [url, origin, name, author],
+            revision,
+            anchor: (index, key),
+            reversed,
+        } = serde_json::from_slice(input)?;
+        if self.reversed_toc(&url)? == reversed {
+            return Err("目录顺序已变更，请重新打开".into());
+        }
+        let count = self.db.execute(
+            "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
+             json_object('reverseToc',json(?1))) WHERE bookUrl=?2 AND origin=?3 AND name=?4 AND author=?5
+             AND lastCheckTime=?6 AND EXISTS (SELECT 1 FROM chapters WHERE bookUrl=?2 AND [index]=?7 AND url=?8)",
+            params![reversed.to_string(),url,origin,name,author,revision,index,key],
+        )?;
+        if count != 1 {
+            return Err("目录已变更，请重新打开".into());
+        }
+        self.reverse_entries(&url)
+    }
+
+    // Keep chapter URLs unchanged: cached text, edits and media use those keys.
+    pub(super) fn reverse_entries(&self, url: &str) -> Result<usize> {
+        let n: usize = self.db.query_row(
+            "SELECT count(*) FROM chapters WHERE bookUrl=? HAVING min([index])=0 AND max([index])=count(*)-1",
+            [url],
+            |r| r.get(0),
+        ).optional()?.ok_or("目录为空或章节序号不连续")?;
+        let invalid = self.db.prepare_cached(
+            "SELECT 1 FROM bookmarks m JOIN books b ON b.name=m.bookName AND b.author=m.bookAuthor
+             WHERE b.bookUrl=? AND (m.chapterIndex<0 OR m.chapterIndex>=?)",
+        )?.exists((url, n))?;
+        if invalid {
+            return Err("书签对应的章节不存在，已保留原目录".into());
+        }
+        // Move through negative indices to respect the unique (bookUrl,index) constraint.
+        self.db.execute(
+            "UPDATE chapters SET [index]=-1-[index] WHERE bookUrl=?",
+            [url],
+        )?;
+        self.db.execute(
+            "UPDATE chapters SET [index]=?+[index] WHERE bookUrl=?",
+            (n, url),
+        )?;
+        let count = self.db.execute(
+            "UPDATE books SET durChapterIndex=?1-1-durChapterIndex,
+             latestChapterTitle=(SELECT title FROM chapters WHERE bookUrl=?2 AND [index]=?1-1)
+             WHERE bookUrl=?2 AND durChapterIndex>=0 AND durChapterIndex<?1 AND totalChapterNum=?1",
+            (n, url),
+        )?;
+        if count != 1 {
+            return Err("阅读进度或章节总数已变更，已保留原目录".into());
+        }
+        self.db.execute(
+            "UPDATE bookmarks SET chapterIndex=?1-1-chapterIndex WHERE (bookName,bookAuthor)=
+             (SELECT name,author FROM books WHERE bookUrl=?2)",
+            (n, url),
+        )?;
+        self.db.execute(
+            "UPDATE caches SET value=json_array(json_extract(value,'$[1]'),json_extract(value,'$[0]'))
+             WHERE key='downloadRange:'||?",
+            [url],
+        )?;
+        Ok(n)
+    }
+
     pub(crate) fn export_root(&self) -> Result<PathBuf> {
         let file = PathBuf::from(self.db.path().ok_or("书库已关闭")?);
         Ok(file.parent().ok_or("无效书库路径")?.join("exports"))
@@ -194,6 +278,47 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(serde_json::to_vec(&indices)?)
     }
+}
+
+#[test]
+fn reverse_directory_keeps_identity_and_rolls_back_bad_bookmarks() -> Result<()> {
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    db.db.execute_batch(
+        "INSERT INTO books(bookUrl,origin,name,author,lastCheckTime,totalChapterNum,durChapterPos,readConfig)
+         VALUES('b','s','n','a',8,3,42,'{\"pageAnim\":2}');
+         INSERT INTO chapters(url,title,isVolume,baseUrl,bookUrl,[index],isVip,isPay)
+         VALUES('a','A',0,'','b',0,0,0),('b','B',0,'','b',1,0,0),('c','C',0,'','b',2,0,0);
+         INSERT INTO bookmarks VALUES(9,'n','a',2,3,'C','abc','note');",
+    )?;
+    db.application("saveDownloadRange", br#"["b","a","b"]"#)?;
+    db.application("editChapter", br#"["b",0,"a",null,"changed",null]"#)?;
+    let reverse = br#"{"book":["b","s","n","a"],"revision":8,"anchor":[0,"a"],"reversed":true}"#;
+    let restore = br#"{"book":["b","s","n","a"],"revision":8,"anchor":[2,"a"],"reversed":false}"#;
+    db.application("reverseToc", reverse)?;
+    assert!(db.application("reverseToc", reverse).is_err());
+    assert!(db.reversed_toc("b")?);
+    assert_eq!(db.cached_text("b", 2, "a")?.as_deref(), Some("changed"));
+    assert_eq!(
+        db.application("downloadRange", br#"["b"]"#)?,
+        r#"[["b","a"],[]]"#
+    );
+    let check = |index, mark| -> Result<bool> {
+        Ok(db.db.query_row(
+            "SELECT durChapterIndex=? AND durChapterPos=42 AND chapterIndex=? AND chapterPos=3
+             AND json_extract(readConfig,'$.pageAnim')=2 FROM books,bookmarks",
+            (index, mark),
+            |r| r.get(0),
+        )?)
+    };
+    assert!(check(2, 0)?);
+    db.db.execute("UPDATE bookmarks SET chapterIndex=8", [])?;
+    assert!(db.application("reverseToc", restore).is_err());
+    assert!(db.reversed_toc("b")?);
+    db.db.execute("UPDATE bookmarks SET chapterIndex=0", [])?;
+    db.application("reverseToc", restore)?;
+    assert!(!db.reversed_toc("b")?);
+    assert_eq!(db.cached_text("b", 0, "a")?.as_deref(), Some("changed"));
+    Ok(())
 }
 
 #[test]

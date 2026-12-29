@@ -148,6 +148,7 @@ impl Store {
             "reindexText" | "changeCharset" => {
                 self.reindex_text(input, action == "changeCharset")?
             }
+            "reverseToc" => self.reverse_toc(input)?,
             "splitLongChapter" => {
                 let (url, key, split): (String, String, bool) = serde_json::from_slice(input)?;
                 let rule: String = self.db.query_row(

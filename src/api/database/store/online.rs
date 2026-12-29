@@ -145,7 +145,7 @@ impl Store {
     }
 
     pub(super) fn online_book(&self, action: &str, input: &[u8]) -> Result<usize> {
-        let (book, entries, source_time, previous, now): (
+        let (book, mut entries, source_time, previous, now): (
             OnlineBook,
             Vec<Chapter>,
             i64,
@@ -177,6 +177,9 @@ impl Store {
                 serde_json::from_value(previous)?;
             if old == *url || name != book.name || author != book.author {
                 return Err("请选择同名同作者的其他版本".into());
+            }
+            if self.reversed_toc(&old)? {
+                entries.reverse();
             }
             let (index,title):(usize,Option<String>)=self.db.query_row(
                 "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=? AND origin=? AND name=? AND author=? AND lastCheckTime=? AND (type & 504)=?",
@@ -221,6 +224,9 @@ impl Store {
                 variable=CASE WHEN origin=? THEN variable ELSE NULL END WHERE bookUrl=?",
                 params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,book.kind,book.word_count,book.origin,old])?;
         } else if let Some(old) = previous.as_i64() {
+            if self.reversed_toc(url)? {
+                entries.reverse();
+            }
             if action == "autoRefresh"
                 && !self
                     .db
