@@ -164,8 +164,9 @@ impl Store {
                 self.reindex_text(&serde_json::to_vec(&(url, key, rule))?, false)?
             }
             "editChapter" => self.edit_chapter(input)?,
+            "keepTitle" => self.set_keep_title(input)?,
             "bookSimulation" => self.book_simulation(input)?,
-            "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" => {
+            "bookReflow" | "bookReplace" | "bookAnimation" | "bookSpeech" | "bookImageStyle" => {
                 let (url, origin, config, value): (String, String, Option<String>, Value) =
                     serde_json::from_slice(input)?;
                 let field = match action {
@@ -176,15 +177,20 @@ impl Store {
                     }
                     "bookReflow" if value.is_boolean() => "reSegment",
                     "bookReplace" if value.is_boolean() => "useReplaceRule",
+                    "bookImageStyle" if matches!(value.as_str(), Some("DEFAULT" | "TEXT" | "FULL" | "SINGLE")) => "imageStyle",
                     "bookAnimation" if value.is_null() || matches!(value.as_i64(), Some(0..=4)) => {
                         "pageAnim"
                     }
                     _ => return Err("阅读选项无效".into()),
                 };
+                let mut patch = serde_json::json!({(field):value});
+                if field == "imageStyle" && value == "SINGLE" {
+                    patch["pageAnim"] = Value::from(0);
+                }
                 let count = self.db.execute(
-                    "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
-                     json_object(?,json(?))) WHERE bookUrl=? AND origin=? AND readConfig IS ?",
-                    params![field, value.to_string(), url, origin, config],
+                    "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),?)
+                     WHERE bookUrl=? AND origin=? AND readConfig IS ?",
+                    params![patch.to_string(), url, origin, config],
                 )?;
                 if count != 1 {
                     return Err("书籍设置已变更".into());
@@ -832,6 +838,14 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
     assert_eq!(
         config,
         serde_json::json!({"useReplaceRule":false,"reSegment":true})
+    );
+    let style = |value: &str| serde_json::to_vec(&("a", "b", config.to_string(), value));
+    assert!(db.application("bookImageStyle", &style("OTHER")?).is_err());
+    db.application("bookImageStyle", &style("SINGLE")?)?;
+    let saved: String = db.db.query_row("SELECT readConfig FROM books", [], |row| row.get(0))?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved)?,
+        serde_json::json!({"useReplaceRule":false,"reSegment":true,"imageStyle":"SINGLE","pageAnim":0})
     );
     Ok(())
 }

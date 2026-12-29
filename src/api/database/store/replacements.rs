@@ -165,20 +165,21 @@ fn export(rows: &[Replacement]) -> Result<Vec<u8>> {
     Ok(funread_app_core::codec::pretty_json(&rows, false)?.into_bytes())
 }
 
-fn reflow(text: &str, title: &str) -> Result<String> {
-    use funread_app_core::reflow::{dictionary, reflow};
+fn character_type(c: char) -> Option<i32> {
     use std::sync::LazyLock;
     static PUNCT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\p{P}").unwrap());
+    Some(if PUNCT.is_match(c.encode_utf8(&mut [0; 4])) {
+        24
+    } else {
+        0
+    })
+}
+
+fn reflow(text: &str, title: &str) -> Result<String> {
+    use funread_app_core::reflow::{dictionary, reflow};
     let raw: Vec<_> = text.encode_utf16().collect();
     let title: Vec<_> = title.encode_utf16().collect();
-    let words = dictionary(&raw, |c| {
-        Some(if PUNCT.is_match(c.encode_utf8(&mut [0; 4])) {
-            24
-        } else {
-            0
-        })
-    })
-    .ok_or("无法分析对话")?;
+    let words = dictionary(&raw, character_type).ok_or("无法分析对话")?;
     // Repeat the same sequence on every read so search and bookmarks retain their offsets.
     let mut state = 1_u32;
     let output = reflow(&raw, &title, true, &words, || {
@@ -198,6 +199,25 @@ fn reflow_joins_broken_lines_without_losing_supplementary_characters() -> Result
 type FilteredText = (String, Vec<i64>);
 
 impl Store {
+    // Keep the original string for chapter search and bookmarks. Only hide its leading title in the reader.
+    pub(crate) fn title_offset(text: &str, name: &str, raw: &str, display: &str) -> Option<usize> {
+        let units: Vec<_> = text.encode_utf16().collect();
+        let name: Vec<_> = name.encode_utf16().collect();
+        for (title, flexible) in [(raw, true), (display, false)] {
+            if title.trim().is_empty() || (!flexible && raw == display) {
+                continue;
+            }
+            let title: Vec<_> = title.encode_utf16().collect();
+            let end = funread_app_core::content::duplicate_title(
+                &units, &name, &title, flexible, true, character_type,
+            )?;
+            if end > 0 && (end as usize) < units.len() {
+                return Some(end as usize);
+            }
+        }
+        None
+    }
+
     pub(crate) fn text_filter(
         &self,
         url: &str,
@@ -401,6 +421,17 @@ impl Store {
         }
         Ok(b"[]".to_vec())
     }
+}
+
+#[test]
+fn title_offset_matches_the_book_prefix_and_keeps_search_positions() {
+    let text = "《雪😀》 第1章\n\t正文";
+    let offset = Store::title_offset(text, "雪😀", "第 1章", "第一章").unwrap();
+    let units: Vec<_> = text.encode_utf16().collect();
+    assert_eq!(String::from_utf16(&units[offset..]).unwrap(), "正文");
+    assert_eq!(Store::title_offset("第一章\n雪", "书", "01", "第一章"), Some(4));
+    assert_eq!(Store::title_offset("序言", "书", "序言", "序言"), None);
+    assert_eq!(Store::title_offset("一场雪", "书", "", "第 1 章"), None);
 }
 
 #[cfg(test)]
