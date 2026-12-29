@@ -214,6 +214,7 @@ fn export_text(id: i64, input: &str) -> Result<String> {
                 task.url.clone(),
                 index,
                 &key,
+                false,
             )?;
             load()?.0
         } else {
@@ -429,12 +430,12 @@ pub(crate) fn library(input: &[u8]) -> String {
             let data = base64::engine::general_purpose::STANDARD.encode(image()?);
             return Ok(format!("[{},[]]", serde_json::to_string(&data)?));
         }
-        if matches!(action, "localChapter" | "chapterPage") {
+        if matches!(action, "localChapter" | "originalChapter" | "chapterPage") {
             let (url, index, key): (String, i32, String) = serde_json::from_str(args.get())?;
             let read = committed(id)?
                 .get(&id)
                 .ok_or("Closed database")?
-                .chapter_file(url, index, &key)?;
+                .chapter_file(url, index, &key, action == "originalChapter")?;
             let page = read()?;
             let result = if action == "chapterPage" {
                 serde_json::to_string(&page)?

@@ -1117,6 +1117,7 @@ impl Store {
         url: String,
         index: i32,
         key: &str,
+        original: bool,
     ) -> Result<impl FnOnce() -> Result<ChapterPage> + use<>> {
         let step = if self.reversed_toc(&url)? { -1 } else { 1 };
         let (href, next, from, to, volume, physical, tags): (
@@ -1149,7 +1150,11 @@ impl Store {
             },
         )?;
         self.managed(&url)?;
-        let edit = self.chapter_edit(&url, index, key)?;
+        let edit = if original {
+            None
+        } else {
+            self.chapter_edit(&url, index, key)?
+        };
         Ok(move || {
             let path = Path::new(&url);
             let source = if extension(path) == "txt" {
@@ -1223,12 +1228,12 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
     let commit = Store::prepare_import(url.into(), "山水.txt".into(), 100, &[], None, None)?;
     commit(&mut db)?;
     assert!(db.import_target(url).is_err());
-    assert!(db.chapter_file(url.into(), 0, "stale").is_err());
+    assert!(db.chapter_file(url.into(), 0, "stale", false).is_err());
     for (index, text) in ["第一章 山\n一段文字😀\r\n", "第二章 水\n完。"]
         .into_iter()
         .enumerate()
     {
-        let read = db.chapter_file(url.into(), index as i32, &format!("{url}#{index}"))?;
+        let read = db.chapter_file(url.into(), index as i32, &format!("{url}#{index}"), false)?;
         assert_eq!(read()?.0, text);
         let words: String = db.db.query_row(
             "SELECT wordCount FROM chapters WHERE bookUrl=?1 AND [index]=?2",
@@ -1237,6 +1242,15 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
         )?;
         assert_eq!(words, format!("{}字", text.encode_utf16().count()));
     }
+    let key = format!("{url}#0");
+    let edit = serde_json::to_vec(&(url, 0, &key, (), "本地修改", ()))?;
+    db.application("editChapter", &edit)?;
+    let read = |raw| db.chapter_file(url.into(), 0, &key, raw)?().map(|page| page.0);
+    assert_eq!(read(true)?, "第一章 山\n一段文字😀\r\n");
+    assert_eq!(read(false)?, "本地修改");
+    fs::remove_file(&path)?;
+    assert!(read(true).is_err());
+    assert_eq!(db.chapter_edit(url, 0, &key)?.as_deref(), Some("本地修改"));
     Ok(())
 }
 
@@ -1261,7 +1275,7 @@ fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> 
     let bad = serde_json::to_vec(&(url, &key, "UTF-8"))?;
     assert!(store.application("changeCharset", &bad).is_err());
     assert_eq!(fs::read(&path)?, bytes.as_ref());
-    let read = store.chapter_file(url.into(), 0, &key)?;
+    let read = store.chapter_file(url.into(), 0, &key, false)?;
     assert_eq!(read()?.0, "第一章 雨\n清晨的小路。\n");
     Ok(())
 }
@@ -1296,7 +1310,7 @@ fn check_txt_rule(reversed: bool) -> Result<()> {
             .db
             .execute("UPDATE books SET readConfig='{\"reverseToc\":true}'", [])?;
         let last = store.reverse_entries(url)? as i32 - 1;
-        let read = store.chapter_file(url.into(), last, &format!("{url}#0"))?;
+        let read = store.chapter_file(url.into(), last, &format!("{url}#0"), false)?;
         assert_eq!(read()?.0, first);
     }
     store.application("reindexText", &args("^第一章|^尾声")?)?;
