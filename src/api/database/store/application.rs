@@ -88,6 +88,7 @@ impl Store {
                 }
                 "previewProgress" => self.remote_progress(input, true)?,
                 "cachedPages" => self.cached_pages(input)?,
+                "pictureChapters" => self.picture_chapters(input)?,
                 "sourceVariable" => {
                     let (url,): (String,) = serde_json::from_slice(input)?;
                     serde_json::to_vec(&self.source_variable(&url)?)?
