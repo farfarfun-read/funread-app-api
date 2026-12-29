@@ -118,6 +118,60 @@ pub extern "C" fn funread_selection_anchor(expanded: bool, top: i32, bottom: i32
 }
 
 /// # Safety
+/// Flutter pins count words and advances, and a separate buffer for count + 1
+/// pairs of UTF-16 end offsets and f32 width bits for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn funread_zh_lines(
+    words: *const i32,
+    advances: *const f32,
+    count: usize,
+    width: f32,
+    chinese: f32,
+    indent: usize,
+    output: *mut i32,
+) -> usize {
+    if count == 0
+        || count >= isize::MAX as usize / 8
+        || words.is_null()
+        || advances.is_null()
+        || output.is_null()
+        || !width.is_finite()
+        || !chinese.is_finite()
+        || width <= 0.0
+        || chinese <= 0.0
+        || indent > count
+    {
+        return 0;
+    }
+    let words = unsafe { std::slice::from_raw_parts(words, count) };
+    let advances = unsafe { std::slice::from_raw_parts(advances, count) };
+    let mut length = 0_i32;
+    for (&word, &advance) in words.iter().zip(advances) {
+        if word > 0xffff || word == -1 || !advance.is_finite() || advance < 0.0 {
+            return 0;
+        }
+        let Some(end) = length.checked_add(if word < 0 { !word } else { 1 }) else {
+            return 0;
+        };
+        length = end;
+    }
+    let Some(mut rows) =
+        funread_app_core::typography::zh_lines(words, advances, width, chinese, indent)
+    else {
+        return 0;
+    };
+    // Android counts carried words at paragraph end. Flutter needs all UTF-16
+    // units there, including a final surrogate pair or combining sequence.
+    let size = rows.len();
+    if size < 2 || size / 2 > count + 1 {
+        return 0;
+    }
+    rows[size - 2] = length;
+    unsafe { output.copy_from_nonoverlapping(rows.as_ptr(), size) };
+    size / 2
+}
+
+/// # Safety
 /// Flutter supplies one aligned eight-float buffer containing press and drag coordinates.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn funread_turn_frame(
@@ -174,4 +228,31 @@ pub unsafe extern "C" fn funread_drag_cursor(
     }
     let layout = unsafe { std::slice::from_raw_parts(layout, count) };
     funread_app_core::selection::drag_cursor(layout, unsafe { &mut *state }, x, y).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::funread_zh_lines;
+
+    #[test]
+    fn chinese_breaks_keep_paired_punctuation_and_complete_utf16_clusters() {
+        let mut output = [0; 10];
+        let mut lines = |words: &[i32; 4]| {
+            let length = unsafe {
+                funread_zh_lines(
+                    words.as_ptr(),
+                    [10.0; 4].as_ptr(),
+                    4,
+                    20.0,
+                    10.0,
+                    0,
+                    output.as_mut_ptr(),
+                )
+            };
+            output[..length * 2].iter().step_by(2).copied().collect::<Vec<_>>()
+        };
+        assert_eq!(lines(&[1, '！' as i32, '》' as i32, !2]), [3, 5]);
+        assert_eq!(lines(&[1, 2, '。' as i32, !2]), [1, 3, 5]);
+        assert!(lines(&[1, 2, 3, -1]).is_empty());
+    }
 }
