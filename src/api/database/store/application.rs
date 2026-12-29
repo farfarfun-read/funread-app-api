@@ -92,10 +92,9 @@ impl Store {
                 "sourceChapter" => {
                     let (index, total, title, titles): (i32, i32, String, Vec<String>) =
                         serde_json::from_slice(input)?;
-                    let selected = crate::api::chapters::source_chapter(
-                        index, total, &title, &titles, false,
-                    )
-                    .ok_or("目录为空")?;
+                    let selected =
+                        crate::api::chapters::source_chapter(index, total, &title, &titles, false)
+                            .ok_or("目录为空")?;
                     serde_json::to_vec(&selected)?
                 }
                 "hasChapterEdits" => {

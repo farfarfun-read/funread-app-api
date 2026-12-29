@@ -518,15 +518,18 @@ pub(crate) fn source_chapter(
     {
         return Some(i);
     }
-    let [start, count, fallback] =
-        chapter_window(index, total, i32::try_from(titles.len()).ok()?);
+    let [start, count, fallback] = chapter_window(index, total, i32::try_from(titles.len()).ok()?);
     if count < 0 && !bookmark {
         return Some(0);
     }
     let parse = |name: &str| {
-        chapter_title(&name.encode_utf16().collect::<Vec<_>>(), true, false, true, |c| {
-            Some((0, -1, c.is_alphanumeric()))
-        })
+        chapter_title(
+            &name.encode_utf16().collect::<Vec<_>>(),
+            true,
+            false,
+            true,
+            |c| Some((0, -1, c.is_alphanumeric())),
+        )
     };
     let (number, old) = parse(title)?;
     let mut numbers = vec![number];

@@ -176,7 +176,11 @@ impl Store {
         if action == "switchOnline" {
             #[derive(Deserialize)]
             struct Previous(
-                String, String, String, String, i64,
+                String,
+                String,
+                String,
+                String,
+                i64,
                 #[serde(default)] bool,
                 #[serde(default)] bool,
             );
@@ -193,9 +197,13 @@ impl Store {
             if original & books::MEDIA_AND_LOCAL != kind && !change_type {
                 return Err("书籍类型不一样，请确认换源".into());
             }
-            if self.db.prepare_cached(
-                "SELECT 1 FROM books WHERE bookUrl!=? AND (bookUrl=? OR (name=? AND author=?))",
-            )?.exists(params![old, url, name, book.author])? {
+            if self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM books WHERE bookUrl!=? AND (bookUrl=? OR (name=? AND author=?))",
+                )?
+                .exists(params![old, url, name, book.author])?
+            {
                 return Err("目标书籍已在书架中".into());
             }
             if !discard_edits && self.has_chapter_edits(&old)? {
@@ -206,8 +214,13 @@ impl Store {
             }
             let titles: Vec<_> = entries.iter().map(|c| c.title.as_str()).collect();
             let position = chapters::source_chapter(
-                index, total, title.as_deref().unwrap_or_default(), &titles, false,
-            ).ok_or("新书源目录无效")?;
+                index,
+                total,
+                title.as_deref().unwrap_or_default(),
+                &titles,
+                false,
+            )
+            .ok_or("新书源目录无效")?;
             let mut marks=self.db.prepare_cached("SELECT time,chapterIndex,chapterName FROM bookmarks WHERE bookName=? AND bookAuthor=?")?;
             let saved = marks
                 .query_map((&name, &author), |r| {
@@ -445,19 +458,36 @@ fn switching_source_moves_marks_and_progress_and_preserves_unconfirmed_edits() -
     db.application("importSources", &serde_json::to_vec(&sources)?)?;
     let row = |key, title| json!({"title":title,"url":key,"vip":false,"volume":false,"pay":false});
     let book = json!({"bookUrl":"a","tocUrl":"toc","origin":"http://a","name":"来信","author":"作者：林舟"});
-    let create = json!([book, [row("1","第一章 春雨"),row("2","第二章 渡口")], 7, null, 8]);
+    let create = json!([
+        book,
+        [row("1", "第一章 春雨"), row("2", "第二章 渡口")],
+        7,
+        null,
+        8
+    ]);
     db.application("onlineBook", &serde_json::to_vec(&create)?)?;
-    db.db.execute("UPDATE books SET durChapterIndex=1,durChapterPos=55,durChapterTitle='第二章 渡口',type=24", [])?;
+    db.db.execute(
+        "UPDATE books SET durChapterIndex=1,durChapterPos=55,durChapterTitle='第二章 渡口',type=24",
+        [],
+    )?;
     db.application("addBookmark", br#"["a",1,"2",12,"quote","note",90]"#)?;
-    db.application("editChapter", br#"{"url":"a","index":1,"key":"2","text":"draft"}"#)?;
+    db.application(
+        "editChapter",
+        br#"{"url":"a","index":1,"key":"2","text":"draft"}"#,
+    )?;
     let titles = ["前言", "第1章 春雨", "第２章 渡口【修订】"];
-    let locate = json!([1,2,"第二章 渡口",titles]);
-    assert_eq!(db.application("sourceChapter", &serde_json::to_vec(&locate)?)?, "[2,[]]");
-    let switch = |discard| serde_json::to_vec(&json!([
-        {"bookUrl":"b","tocUrl":"list","origin":"http://b","name":"来信","author":"林舟"},
-        [row("0",titles[0]),row("1",titles[1]),row("2",titles[2])],
-        7, ["a","http://a","来信","作者：林舟",8,discard,false],9
-    ]));
+    let locate = json!([1, 2, "第二章 渡口", titles]);
+    assert_eq!(
+        db.application("sourceChapter", &serde_json::to_vec(&locate)?)?,
+        "[2,[]]"
+    );
+    let switch = |discard| {
+        serde_json::to_vec(&json!([
+            {"bookUrl":"b","tocUrl":"list","origin":"http://b","name":"来信","author":"林舟"},
+            [row("0",titles[0]),row("1",titles[1]),row("2",titles[2])],
+            7, ["a","http://a","来信","作者：林舟",8,discard,false],9
+        ]))
+    };
     assert!(db.application("switchOnline", &switch(false)?).is_err());
     assert_eq!(db.chapter_edit("a", 1, "2")?.as_deref(), Some("draft"));
     db.application("switchOnline", &switch(true)?)?;
