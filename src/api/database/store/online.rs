@@ -261,7 +261,9 @@ impl Store {
                 .query_map([url], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (stamp, key) in saved_marks {
-                let i = *by_url.get(key.as_str()).ok_or("新目录缺少书签章节，已保留原目录")?;
+                let i = *by_url
+                    .get(key.as_str())
+                    .ok_or("新目录缺少书签章节，已保留原目录")?;
                 self.db.execute(
                     "UPDATE bookmarks SET chapterIndex=?,chapterName=? WHERE time=?",
                     params![i, entries[i].title, stamp],
