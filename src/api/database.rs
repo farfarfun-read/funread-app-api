@@ -17,6 +17,18 @@ const DATABASE_OPEN: [&str; 5] = [
 mod store;
 pub(crate) use store::{ShelfQuery, Store};
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ImportOptions {
+    pub credits: Option<[String; 2]>,
+    pub charset: Option<String>,
+    pub groups: BTreeMap<i64, String>,
+    #[serde(rename = "remoteRevision")]
+    pub remote_revision: Option<i64>,
+    #[serde(rename = "archiveName")]
+    pub archive_name: Option<String>,
+}
+
 struct Catalog {
     version: i32,
     identity: String,

@@ -1,11 +1,12 @@
 use super::{Result, Store};
+use crate::api::database::ImportOptions;
 use encoding_rs::Encoding;
 use funread_app_core::{content, epub_read::Epub, html, mobi::Mobi, text_file, umd::Umd};
 use regex::Regex;
 use rusqlite::params;
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -27,16 +28,35 @@ struct Directory {
     chapters: Vec<Entry>,
     charset: Option<String>,
     toc_rule: Option<String>,
+    words: Option<String>,
 }
 
-fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Option<usize>> {
+fn select_text_rule(
+    file: &mut File,
+    original: Option<&mut OriginalText>,
+    rules: &[(&str, fancy_regex::Regex)],
+) -> Result<Option<usize>> {
     if rules.is_empty() {
         return Ok(None);
     }
     let mut sample = Vec::new();
-    Read::by_ref(file).take(512_000).read_to_end(&mut sample)?;
-    file.rewind()?;
-    let mut scores = vec![(0, 0, 0); rules.len()];
+    if let Some(raw) = original {
+        // A 512000-byte GBK sample can occupy substantially more space in the UTF-8 copy.
+        raw.file
+            .by_ref()
+            .take(512_000 - raw.first)
+            .read_to_end(&mut sample)?;
+        raw.file.seek(SeekFrom::Start(raw.first))?;
+        let mut decoded = String::with_capacity(sample.len() * 4 + 8);
+        if !raw.decoder().push(&sample, false, &mut decoded) {
+            return Err("无法读取目录样本".into());
+        }
+        sample = decoded.into_bytes();
+    } else {
+        Read::by_ref(file).take(512_000).read_to_end(&mut sample)?;
+        file.rewind()?;
+    }
+    let mut scores = vec![(0, 0); rules.len()];
     let mut pos = 0;
     for bytes in sample.split_inclusive(|&b| b == b'\n') {
         let Ok(line) = std::str::from_utf8(bytes) else {
@@ -49,7 +69,7 @@ fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Opt
             } else {
                 format!("\n{raw}")
             };
-            for (rule, (score, last, matches)) in rules.iter().zip(&mut scores) {
+            for ((_, rule), (score, last)) in rules.iter().zip(&mut scores) {
                 if let Ok(Some(m)) = rule.find_from_pos(&input, usize::from(pos != 0)) {
                     let base = pos - i32::from(pos != 0);
                     let start = base + input[..m.start()].encode_utf16().count() as i32;
@@ -57,20 +77,19 @@ fn select_text_rule(file: &mut File, rules: &[fancy_regex::Regex]) -> Result<Opt
                     if let Some([hits, next]) = text_file::rule_hits(&[start, end], *last) {
                         *score += hits;
                         *last = next;
-                        *matches += 1;
                     }
                 }
             }
         }
         pos += line.encode_utf16().count() as i32;
     }
-    // Keep the existing fallback for isolated headings in short documents.
+    // Android accepts a single hit and keeps the first rule when scores tie.
     Ok(scores
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, (_, _, count))| *count >= 2)
-        .max_by_key(|(_, (score, _, _))| score)
+        .filter(|(_, (score, _))| *score > 0)
+        .max_by_key(|(_, (score, _))| score)
         .map(|(index, _)| index))
 }
 
@@ -79,54 +98,256 @@ fn text_path(path: &Path, href: &str) -> Result<std::path::PathBuf> {
         return Ok(path.to_owned());
     };
     let codec = Encoding::for_label(label.as_bytes()).ok_or("未知文本编码")?;
-    Ok(path.with_extension(format!("{}.utf8", codec.name())))
+    let name = if label == "GB2312" {
+        label
+    } else {
+        codec.name()
+    };
+    Ok(path.with_extension(format!("{name}.utf8")))
 }
 
-fn plain_ranges(file: &mut File, mut start: u64, end: u64) -> Result<Vec<(u64, u64)>> {
-    file.seek(SeekFrom::Start(start))?;
-    let rows =
-        text_file::plain_chapters(&mut *file, start.try_into()?, end.try_into()?, |_| Some(0))
-            .ok_or("文本分章失败")?;
-    let mut ranges = Vec::with_capacity(rows.len());
-    for [_, _, _, limit, _] in rows {
-        let mut limit = limit as u64;
-        // A window may end inside a UTF-8 scalar on an unbroken line.
-        if limit < end {
+// The WHATWG decoder aliases GB2312 to GBK. Reuse the strict export table so a
+// round trip preserves both punctuation and byte offsets, even at a chunk edge.
+enum TextDecoder {
+    Gb2312(Option<u8>),
+    Other(encoding_rs::Decoder),
+}
+
+impl TextDecoder {
+    fn push(&mut self, bytes: &[u8], last: bool, output: &mut String) -> bool {
+        match self {
+            Self::Gb2312(lead) => {
+                static TABLE: LazyLock<std::collections::HashMap<[u8; 2], char>> =
+                    LazyLock::new(|| {
+                        crate::database::GB2312
+                            .iter()
+                            .map(|(&ch, &pair)| (pair, ch))
+                            .collect()
+                    });
+                for &byte in bytes {
+                    if let Some(first) = lead.take() {
+                        let Some(&ch) = TABLE.get(&[first, byte]) else {
+                            return false;
+                        };
+                        output.push(ch);
+                    } else if byte.is_ascii() {
+                        output.push(char::from(byte));
+                    } else {
+                        *lead = Some(byte);
+                    }
+                }
+                !last || lead.is_none()
+            }
+            Self::Other(decoder) => {
+                let (status, n, invalid) = decoder.decode_to_string(bytes, output, last);
+                !invalid && n == bytes.len() && status == encoding_rs::CoderResult::InputEmpty
+            }
+        }
+    }
+}
+
+// The reader stores UTF-8 offsets, but Android measures both chapter limits in source bytes.
+#[derive(Clone, Copy)]
+struct TextOffset {
+    utf8: u64,
+    source: u64,
+}
+
+struct OriginalText {
+    file: BufReader<File>,
+    encoding: &'static Encoding,
+    gb2312: bool,
+    first: u64,
+    at: u64,
+    end: u64,
+}
+
+impl OriginalText {
+    fn open(path: &Path, encoding: &'static Encoding, gb2312: bool) -> Result<Option<Self>> {
+        // The UTF-8 copy already excludes any BOM.
+        if encoding == encoding_rs::UTF_8 {
+            return Ok(None);
+        }
+        let mut file = BufReader::new(File::open(path)?);
+        let end = file.get_ref().metadata()?.len();
+        let first = Encoding::for_bom(file.fill_buf()?).map_or(0, |(_, n)| n);
+        file.consume(first);
+        Ok(Some(Self {
+            file,
+            encoding,
+            gb2312,
+            first: first as u64,
+            at: first as u64,
+            end,
+        }))
+    }
+
+    fn utf16(&self) -> bool {
+        self.encoding == encoding_rs::UTF_16LE || self.encoding == encoding_rs::UTF_16BE
+    }
+
+    fn decoder(&self) -> TextDecoder {
+        if self.gb2312 {
+            TextDecoder::Gb2312(None)
+        } else {
+            TextDecoder::Other(self.encoding.new_decoder_without_bom_handling())
+        }
+    }
+
+    fn next_line(&mut self, units: u64) -> Result<()> {
+        if self.utf16() {
+            self.at = self.first + units * 2;
+        } else {
+            // Other supported encodings keep line feeds as single ASCII bytes.
+            let consumed = self.file.skip_until(b'\n')?;
+            if consumed == 0 {
+                return Err("原文件与解码副本不符".into());
+            }
+            self.at += consumed as u64;
+        }
+        if self.at > self.end {
+            return Err("原文件与解码副本不符".into());
+        }
+        Ok(())
+    }
+
+    fn title_bytes(&self, title: &str) -> u64 {
+        if self.utf16() {
+            title.encode_utf16().count() as u64 * 2
+        } else if self.gb2312 {
+            title
+                .chars()
+                .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                .sum()
+        } else {
+            self.encoding.encode(title).0.len() as u64
+        }
+    }
+}
+
+impl Entry {
+    fn text(title: String, start: u64, end: u64, units: u64, count: u64) -> Result<Self> {
+        Ok(Self {
+            title,
+            bytes: Some((start, end)),
+            words: Some(crate::api::books::word_count_label(count.try_into()?, None)),
+            units,
+            ..Self::default()
+        })
+    }
+}
+
+fn plain_entries(
+    file: &mut File,
+    original: Option<&mut OriginalText>,
+    start: TextOffset,
+    end: TextOffset,
+    title: Option<&str>,
+    mut units: u64,
+) -> Result<Vec<Entry>> {
+    let from = start.source.try_into()?;
+    let to = end.source.try_into()?;
+    let rows = if let Some(raw) = original {
+        raw.file.seek(SeekFrom::Start(start.source))?;
+        let mut decoder = raw.decoder();
+        let mut decoded = String::new();
+        let mut consumed = start.source;
+        // Carry an unfinished scalar across raw byte windows. The callback accumulates
+        // corresponding UTF-8 byte lengths, including the short tail merged by the core.
+        text_file::plain_chapters(&mut raw.file, from, to, |part| {
+            if part.is_empty() {
+                return Some(0);
+            }
+            decoded.clear();
+            decoded.reserve(part.len() * 4 + 8);
+            consumed += part.len() as u64;
+            decoder
+                .push(part, consumed == end.source, &mut decoded)
+                .then_some(decoded.len() as i32)
+        })
+    } else {
+        file.seek(SeekFrom::Start(start.utf8))?;
+        text_file::plain_chapters(&mut *file, from, to, |part| Some(part.len() as i32))
+    }
+    .ok_or("文本分章失败")?;
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut cursor = start.utf8;
+    let mut boundary = cursor;
+    for [block, number, _, _, bytes] in rows {
+        boundary += bytes as u64;
+        let mut limit = boundary;
+        // A 512000-byte window may end inside an unbroken UTF-8 line.
+        if limit < end.utf8 {
             file.seek(SeekFrom::Start(limit))?;
             let mut byte = [0];
             while file.read(&mut byte)? != 0 && byte[0] & 0xc0 == 0x80 {
                 limit += 1;
             }
         }
-        if start < limit {
-            ranges.push((start, limit));
-            start = limit;
+        if limit > end.utf8 {
+            return Err("原文件与解码副本不符".into());
+        }
+        if cursor < limit {
+            file.seek(SeekFrom::Start(cursor))?;
+            let mut part = String::new();
+            Read::by_ref(file)
+                .take(limit - cursor)
+                .read_to_string(&mut part)?;
+            let count = part.encode_utf16().count() as u64;
+            let name = match title {
+                Some(name) => format!("{name}({})", entries.len() + 1),
+                None => format!("第{block}章({number})"),
+            };
+            entries.push(Entry::text(name, cursor, limit, units, count)?);
+            units += count;
+            cursor = limit;
         }
     }
-    if start != end {
+    if cursor != end.utf8 {
         return Err("分章内容不完整".into());
     }
-    Ok(ranges)
+    Ok(entries)
 }
 
 impl Directory {
-    fn title_from_name(&mut self, filename: &str) {
+    fn title_from_name(&mut self, filename: &str, credits: Option<&[String; 2]>) {
         let stem = filename.rsplit_once('.').map_or(filename, |(name, _)| name);
         let units: Vec<_> = stem.encode_utf16().collect();
-        if let Some([_, _, a, b, c, d]) = content::file_credits(&units, true) {
-            if self.title.trim().is_empty() {
-                self.title = String::from_utf16_lossy(&units[a as usize..b as usize])
-                    .trim()
-                    .to_owned();
+        let clean = |text: &[u16], author: bool| {
+            String::from_utf16_lossy(&content::strip_credit(text, author, true, true))
+                .trim_matches(|c| c <= ' ')
+                .to_owned()
+        };
+        let (name, author) = if let Some([name, author]) = credits {
+            (name.clone(), author.clone())
+        } else if let Some([a, b, c, d, e, f]) = content::file_credits(&units, true) {
+            let author = [
+                &units[a as usize..b as usize],
+                &units[e as usize..f as usize],
+            ]
+            .concat();
+            (
+                String::from_utf16_lossy(&units[c as usize..d as usize]),
+                clean(&author, true),
+            )
+        } else {
+            let name = clean(&units, false);
+            let rest: Vec<_> = stem.replace(&name, "").encode_utf16().collect();
+            let mut author = clean(&rest, true);
+            if author.encode_utf16().count() == units.len() {
+                author.clear();
             }
-            if self.author.trim().is_empty() {
-                self.author = String::from_utf16_lossy(&units[c as usize..d as usize])
-                    .trim()
-                    .to_owned();
-            }
-        }
+            (name, author)
+        };
         if self.title.trim().is_empty() {
-            self.title = stem.trim().to_owned();
+            self.title = if name.trim().is_empty() {
+                stem.trim().to_owned()
+            } else {
+                name
+            };
+        }
+        if self.author.trim().is_empty() {
+            self.author = author;
         }
     }
 
@@ -150,7 +371,11 @@ impl Directory {
         file.rewind()?;
         let bom = Encoding::for_bom(&prefix).map(|(e, _)| e);
         let encoding = match charset {
-            Some("UTF-16" | "Unicode") => Some(bom.unwrap_or(encoding_rs::UTF_16BE)),
+            Some("UTF-16" | "Unicode") => Some(if bom == Some(encoding_rs::UTF_16LE) {
+                encoding_rs::UTF_16LE
+            } else {
+                encoding_rs::UTF_16BE
+            }),
             Some(name) => Encoding::for_label_no_replacement(name.as_bytes()),
             None => bom.or_else(|| {
                 Encoding::for_label(funread_app_core::charset::detect(&prefix).as_bytes())
@@ -160,7 +385,12 @@ impl Directory {
         if bom.is_some_and(|codec| codec != encoding) {
             return Err("指定编码与文件头不符".into());
         }
-        let mut decoder = encoding.new_decoder_with_bom_removal();
+        let gb2312 = charset.is_some_and(|name| name.eq_ignore_ascii_case("GB2312"));
+        let mut decoder = if gb2312 {
+            TextDecoder::Gb2312(None)
+        } else {
+            TextDecoder::Other(encoding.new_decoder_with_bom_removal())
+        };
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("缺少导入目录")?)?;
         let mut bytes = [0u8; 32 * 1024];
         let mut output = String::with_capacity(bytes.len() * 4);
@@ -169,9 +399,7 @@ impl Directory {
             if charset == Some("ASCII") && !bytes[..n].is_ascii() {
                 return Err("文件包含非 ASCII 字符".into());
             }
-            let (status, consumed, invalid) =
-                decoder.decode_to_string(&bytes[..n], &mut output, n == 0);
-            if invalid || consumed != n || status != encoding_rs::CoderResult::InputEmpty {
+            if !decoder.push(&bytes[..n], n == 0, &mut output) {
                 return Err("文本解码失败，请检查文件编码".into());
             }
             temp.write_all(output.as_bytes())?;
@@ -181,19 +409,23 @@ impl Directory {
             }
         }
         temp.as_file().sync_all()?;
-        let mut range = [0, temp.as_file().metadata()?.len()];
         let mut dir = Self::text_chapters(
             temp.reopen()?,
             patterns,
-            if explicit { &mut range } else { &mut [] },
+            &mut [],
+            explicit,
             split,
+            OriginalText::open(path, encoding, gb2312)?,
         )?;
         dir.charset = Some(charset.unwrap_or(encoding.name()).to_owned());
         // Keep original TXT bytes for future charset changes, even after a failed transaction.
         if extension(path) != "txt" {
             temp.persist(path)?;
         } else if encoding != encoding_rs::UTF_8 || bom.is_some() {
-            let href = format!("charset:{}", encoding.name());
+            let href = format!(
+                "charset:{}",
+                if gb2312 { "GB2312" } else { encoding.name() }
+            );
             temp.persist(text_path(path, &href)?)?;
             for chapter in &mut dir.chapters {
                 chapter.href.clone_from(&href);
@@ -206,33 +438,44 @@ impl Directory {
         mut file: File,
         patterns: &[String],
         previous: &mut [u64],
+        explicit: bool,
         split: bool,
+        mut original: Option<OriginalText>,
     ) -> Result<Self> {
         static HEADING: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?i)^(?:序章|楔子|终章|尾声|番外|前言|后记|第\s{0,4}[0-9０-９〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+\s{0,4}[卷章节回话部篇集]|chapter\s+\d+)"
         ).unwrap()
         });
-        let custom: Vec<_> = patterns
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                fancy_regex::RegexBuilder::new(&format!("(?m){p}"))
-                    .backtrack_limit(100_000)
-                    .delegate_size_limit(2 << 20)
-                    .build()
-            })
-            .collect::<std::result::Result<_, _>>()?;
+        let mut custom = Vec::new();
+        for pattern in patterns.iter().filter(|p| !p.is_empty()) {
+            let rule = fancy_regex::RegexBuilder::new(&format!("(?m){pattern}"))
+                .backtrack_limit(100_000)
+                .delegate_size_limit(2 << 20)
+                .build();
+            match rule {
+                Ok(regex) => custom.push((pattern.as_str(), regex)),
+                Err(error) if explicit => return Err(error.into()),
+                Err(_) => continue,
+            }
+        }
         let mut bytes = [0u8; 32 * 1024];
         let length = file.metadata()?.len();
-        let explicit = !previous.is_empty();
+        let first = TextOffset {
+            utf8: 0,
+            source: original.as_ref().map_or(0, |s| s.first),
+        };
+        let last = TextOffset {
+            utf8: length,
+            source: original.as_ref().map_or(length, |s| s.end),
+        };
+        if previous.last().is_some_and(|&n| n != length) || (explicit && custom.len() != 1) {
+            return Err("原文件长度或目录规则已变更".into());
+        }
         let selected = if explicit {
-            if custom.len() != 1 || previous.last() != Some(&length) {
-                return Err("原文件长度或目录规则已变更".into());
-            }
             Some(0)
         } else {
-            select_text_rule(&mut file, &custom)?
+            select_text_rule(&mut file, original.as_mut(), &custom)?
         };
         let mut boundary = 0;
         let mut headings = Vec::new();
@@ -240,6 +483,7 @@ impl Directory {
         let mut line_start = 0;
         let mut offset = 0;
         let mut beginning = true;
+        let mut intro_end = 0;
         let mut title = Vec::new();
         let mut skip = false;
         while offset < length {
@@ -271,30 +515,41 @@ impl Directory {
                             let heading = text.chars().count() <= 100
                                 && match selected {
                                     Some(i) if line_start > 0 => custom[i]
+                                        .1
                                         .find_from_pos(
                                             &format!("\n{}", raw.trim_end_matches('\r')),
                                             1,
                                         )
                                         .is_ok_and(|m| m.is_some()),
-                                    Some(i) => custom[i].is_match(raw.trim_end_matches('\r'))?,
-                                    None => {
-                                        HEADING.is_match(text)
-                                            || custom
-                                                .iter()
-                                                .any(|r| r.is_match(raw).unwrap_or(false))
-                                    }
+                                    Some(i) => custom[i].1.is_match(raw.trim_end_matches('\r'))?,
+                                    None => patterns.is_empty() && HEADING.is_match(text),
                                 };
                             if heading {
                                 let from = offset - title.len() as u64 - u64::from(byte == b'\n');
                                 if headings.is_empty() && !beginning && from > 0 {
-                                    headings.push((0, "前言".to_owned(), 0));
+                                    intro_end = from;
+                                    headings.push((first, "前言".to_owned(), 0, false));
                                 }
-                                headings.push((from, text.to_owned(), line_start));
+                                let start = TextOffset {
+                                    utf8: from,
+                                    source: original.as_ref().map_or(from, |s| s.at),
+                                };
+                                headings.push((start, text.to_owned(), line_start, true));
+                            } else if let Some(last) = headings.last_mut() {
+                                last.3 = false;
                             }
                             beginning = false;
                         }
                     } else {
                         beginning = false;
+                        if let Some(last) = headings.last_mut() {
+                            last.3 = false;
+                        }
+                    }
+                    if byte == b'\n'
+                        && let Some(raw) = original.as_mut()
+                    {
+                        raw.next_line(units)?;
                     }
                     line_start = units;
                     title.clear();
@@ -309,82 +564,84 @@ impl Directory {
         if beginning {
             return Err("空文件".into());
         }
-        if explicit {
-            if boundary + 1 != previous.len() || headings.is_empty() {
-                return Err("未找到匹配的章节或旧目录不完整，保留原目录".into());
-            }
-            previous[boundary] = units;
-            headings[0].0 = 0;
-            headings[0].2 = 0;
+        if (explicit && headings.is_empty())
+            || (!previous.is_empty() && boundary + 1 != previous.len())
+        {
+            return Err("未找到匹配的章节或旧目录不完整，保留原目录".into());
         }
-        if split && length > 102_400 && !headings.is_empty() {
-            let mut expanded = Vec::new();
-            for (i, (start, title, first)) in headings.iter().enumerate() {
-                expanded.push(headings[i].clone());
-                let end = headings.get(i + 1).map_or(length, |h| h.0);
-                if end - start <= 102_400 {
-                    continue;
+        if let Some(last) = previous.last_mut() {
+            *last = units;
+        }
+        if let Some(heading) = headings.first_mut() {
+            heading.0 = first;
+            heading.2 = 0;
+        }
+        let mut description = String::new();
+        if intro_end > 0 {
+            let mut bytes = vec![0; intro_end.min(2000) as usize];
+            file.rewind()?;
+            file.read_exact(&mut bytes)?;
+            let mut remaining = 500;
+            for c in String::from_utf8_lossy(&bytes).chars() {
+                if remaining < c.len_utf16() {
+                    break;
                 }
-                // Keep the title's byte range so progress and bookmarks remain reversible.
-                file.seek(SeekFrom::Start(*start))?;
-                let mut prefix = vec![0; title.len()];
-                file.read_exact(&mut prefix)?;
-                let header = prefix == title.as_bytes();
-                let body = start + if header { title.len() as u64 } else { 0 };
-                let mut at = first
-                    + if header {
-                        title.encode_utf16().count() as u64
-                    } else {
-                        0
-                    };
-                if !header {
-                    expanded.pop();
-                }
-                let ranges = plain_ranges(&mut file, body, end)?;
-                for (j, (pos, limit)) in ranges.into_iter().enumerate() {
-                    file.seek(SeekFrom::Start(pos))?;
-                    let mut part = String::new();
-                    Read::by_ref(&mut file)
-                        .take(limit - pos)
-                        .read_to_string(&mut part)?;
-                    expanded.push((pos, format!("{title}({})", j + 1), at));
-                    at += part.encode_utf16().count() as u64;
-                }
+                remaining -= c.len_utf16();
+                description.push(c);
             }
-            headings = expanded;
         }
         let mut chapters = Vec::new();
         if headings.is_empty() {
-            for (start, end) in plain_ranges(&mut file, 0, length)? {
-                chapters.push(Entry {
-                    title: format!("第{}章", chapters.len() + 1),
-                    bytes: Some((start, end)),
-                    ..Entry::default()
-                });
-            }
+            chapters = plain_entries(&mut file, original.as_mut(), first, last, None, 0)?;
         } else {
-            for (i, (start, title, first)) in headings.iter().enumerate() {
-                let end = headings.get(i + 1).map_or(length, |h| h.0);
-                let count = headings.get(i + 1).map_or(units, |h| h.2) - first;
-                let words = if count > 10_000 {
-                    let value = format!("{:.1}", count as f64 / 10_000.0);
-                    format!("{}万字", value.trim_end_matches(".0"))
-                } else {
-                    format!("{count}字")
-                };
-                chapters.push(Entry {
-                    title: title.clone(),
-                    bytes: Some((*start, end)),
-                    words: Some(words),
-                    units: *first,
-                    ..Entry::default()
-                });
+            for (i, &(start, ref title, position, blank)) in headings.iter().enumerate() {
+                let next = headings.get(i + 1);
+                let end = next.map_or(last, |h| h.0);
+                if !split || end.source - start.source <= 102_400 {
+                    let count = next.map_or(units, |h| h.2) - position;
+                    let mut chapter =
+                        Entry::text(title.clone(), start.utf8, end.utf8, position, count)?;
+                    chapter.volume = blank && next.is_some();
+                    chapters.push(chapter);
+                    continue;
+                }
+                // Retain the title range so bookmarks can move back when splitting is turned off.
+                file.seek(SeekFrom::Start(start.utf8))?;
+                let mut prefix = vec![0; title.len()];
+                file.read_exact(&mut prefix)?;
+                let mut body = start;
+                let mut at = position;
+                if prefix == title.as_bytes() {
+                    let bytes = title.len() as u64;
+                    body.utf8 += bytes;
+                    body.source += original
+                        .as_ref()
+                        .map_or(bytes, |raw| raw.title_bytes(title));
+                    let count = title.encode_utf16().count() as u64;
+                    chapters.push(Entry::text(
+                        title.clone(),
+                        start.utf8,
+                        body.utf8,
+                        position,
+                        count,
+                    )?);
+                    at += count;
+                }
+                chapters.extend(plain_entries(
+                    &mut file,
+                    original.as_mut(),
+                    body,
+                    end,
+                    Some(title),
+                    at,
+                )?);
             }
         }
         Ok(Self {
             chapters,
-            toc_rule: selected
-                .and_then(|i| patterns.iter().filter(|p| !p.is_empty()).nth(i).cloned()),
+            description,
+            words: Some(crate::api::books::word_count_label(units.try_into()?, None)),
+            toc_rule: selected.map(|i| custom[i].0.to_owned()),
             ..Self::default()
         })
     }
@@ -394,6 +651,7 @@ impl Directory {
         filename: &str,
         patterns: &[String],
         pages: Option<usize>,
+        options: &ImportOptions,
     ) -> Result<Self> {
         let reader = || File::open(path).map(BufReader::new);
         let mut directory = match extension(path).as_str() {
@@ -416,7 +674,10 @@ impl Directory {
                     ..Self::default()
                 }
             }
-            "txt" | "md" => Self::text(path, patterns)?,
+            "txt" | "md" => match &options.charset {
+                Some(charset) => Self::decode_text(path, patterns, Some(charset), false, true)?,
+                None => Self::text(path, patterns)?,
+            },
             "umd" => {
                 let book = Umd::read(reader()?)?;
                 let meta = serde_json::to_value(&book)?;
@@ -478,7 +739,7 @@ impl Directory {
             }
             _ => return Err("无法识别电子书格式".into()),
         };
-        directory.title_from_name(filename);
+        directory.title_from_name(filename, options.credits.as_ref());
         if directory.title.is_empty() || directory.chapters.is_empty() {
             return Err("书名或目录为空".into());
         }
@@ -508,6 +769,7 @@ impl Directory {
             chapters: Vec::new(),
             charset: None,
             toc_rule: None,
+            words: None,
         }
     }
 }
@@ -553,8 +815,9 @@ fn epub_part(page: &str, start: &str, stop: &str, tags: i64) -> Result<String> {
             .find(|node| node.attribute("id") == Some(id) || node.attribute("name") == Some(id))
             .map_or(fallback, |node| node.range().start)
     };
-    let mut from = fragment(start, 0);
-    let to = fragment(stop, page.len());
+    let root = doc.root_element().range();
+    let mut from = fragment(start, root.start);
+    let to = fragment(stop, root.end);
     if from > to {
         return Err("EPUB 章节范围错误".into());
     }
@@ -765,7 +1028,7 @@ fn epub_body(
 
 fn markup(text: &str) -> Result<String> {
     static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<(?:head|style|script)\b[^>]*>.*?</(?:head|style|script)>").unwrap()
+        Regex::new(r"(?is)<(?:head|style|script)\b[^>]*>.*?</(?:head|style|script)>|<\?xml\b.*?\?>|<!DOCTYPE\b[^>]*>").unwrap()
     });
     let visible = HIDDEN.replace_all(text, "");
     let units = html::format_html(
@@ -775,7 +1038,34 @@ fn markup(text: &str) -> Result<String> {
         |ch| Some(ch.is_numeric()),
     )
     .ok_or("正文解析失败")?;
-    Ok(String::from_utf16_lossy(&units))
+    // Decode after stripping tags so &lt;img&gt; remains literal text.
+    let decoded = units
+        .contains(&38)
+        .then(|| html::unescape_html4(&units))
+        .flatten();
+    Ok(String::from_utf16_lossy(
+        decoded.as_deref().unwrap_or(&units),
+    ))
+}
+
+#[test]
+fn exported_epub_prologue_and_entities_do_not_change_illustration_anchors() -> Result<()> {
+    let page = r#"<?xml version="1.0"?><!DOCTYPE html><html><head><title>Title</title></head><body>甲&amp;😀<img src="a.png"/>&lt;乙&gt;</body></html>"#;
+    let part = epub_part(page, "", "", 0)?;
+    let text = markup(&part)?;
+    assert_eq!(text.trim(), "甲&😀<乙>");
+    let mut images = Illustrations::default();
+    collect_images("OPS/p.xhtml", &part, 0, &mut images);
+    let at = text.split_once('<').unwrap().0.encode_utf16().count();
+    assert_eq!(
+        illustration_offsets(&part, &images.starts, &text),
+        Some(vec![at])
+    );
+    assert_eq!(
+        markup("<?xml version='1.0'?><!DOCTYPE html><br>甲&amp;乙")?.trim(),
+        "甲&乙"
+    );
+    Ok(())
 }
 
 impl Store {
@@ -821,8 +1111,31 @@ impl Store {
         patterns: &[String],
         pages: Option<usize>,
         previous: Option<[String; 3]>,
+        options: ImportOptions,
     ) -> Result<impl FnOnce(&mut Store) -> Result<String>> {
-        let dir = Directory::read(Path::new(&url), &filename, patterns, pages)?;
+        if options.credits.as_ref().is_some_and(|[name, author]| {
+            name.trim().is_empty()
+                || [name, author]
+                    .iter()
+                    .any(|v| v.len() > 4096 || v.contains(char::is_control))
+        }) || options.charset.as_ref().is_some_and(|name| name.len() > 64)
+            || options.archive_name.as_ref().is_some_and(|name| {
+                previous.is_some()
+                    || name.len() > 2048
+                    || name.contains(['/', '\\'])
+                    || name.contains(char::is_control)
+                    || !matches!(extension(Path::new(name)).as_str(), "zip" | "7z" | "rar")
+            })
+            || (previous.is_some() && !options.groups.is_empty())
+            || (options.remote_revision.is_some()
+                && (previous.is_none()
+                    || options.credits.is_some()
+                    || filename.contains(['/', '\\'])))
+            || options.groups.keys().any(|id| id.count_ones() != 1)
+        {
+            return Err("书名、编码或导入分组无效".into());
+        }
+        let dir = Directory::read(Path::new(&url), &filename, patterns, pages, &options)?;
         Ok(move |store: &mut Store| {
             store.import_target(&url)?;
             store.begin()?;
@@ -833,12 +1146,37 @@ impl Store {
                         .parent()
                         .ok_or("无效书库")?
                         .join("books");
-                    if Path::new(old).starts_with(root) || store.managed(old).is_ok() {
+                    if let Some(revision) = options.remote_revision {
+                        if !db.prepare_cached(
+                            "SELECT 1 FROM books WHERE bookUrl=? AND originName=? AND lastCheckTime=?
+                             AND (origin='loc_book' OR origin GLOB 'webDav::*')",
+                        )?.exists(params![old, filename, revision])? {
+                            return Err("书籍已变更，请刷新后重试".into());
+                        }
+                        if store.has_chapter_edits(old)? {
+                            return Err("本地章节已有修改，已保留原书".into());
+                        }
+                        // The staged copy is always a fresh file. Never overwrite the previous
+                        // file or a file referenced by an upgraded Android row.
+                        if fs::canonicalize(&url)? != Path::new(&url)
+                            || Path::new(&url).parent() == Path::new(old).parent()
+                        {
+                            return Err("新旧书籍目录不能相同".into());
+                        }
+                        if store.reversed_toc(old)?
+                            && db
+                                .prepare_cached("SELECT 1 FROM chapters WHERE bookUrl=?")?
+                                .exists([old])?
+                        {
+                            store.reverse_entries(old)?;
+                        }
+                    } else if Path::new(old).starts_with(root) || store.managed(old).is_ok() {
                         return Err("不能替换已导入的本地文件".into());
                     }
                     let (saved,title):(usize,Option<String>) = db.query_row(
-                        "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=? AND origin='loc_book' AND name=? AND author=?",
-                        params![old,name,author], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                        "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=? AND name=? AND author=?
+                         AND (origin='loc_book' OR (? AND origin GLOB 'webDav::*'))",
+                        params![old,name,author,options.remote_revision.is_some()], |r| Ok((r.get(0)?,r.get(1)?)))?;
                     let locate = |index: usize, title: Option<&str>| -> Result<usize> {
                         if let Some(title) = title.filter(|v| !v.trim().is_empty())
                             && let Some((i, _)) = dir
@@ -874,7 +1212,7 @@ impl Store {
                         )?;
                     }
                     db.execute("DELETE FROM chapters WHERE bookUrl=?", [old])?;
-                    db.execute("UPDATE books SET bookUrl=?,originName=?,type=264,totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=? WHERE bookUrl=?",
+                    db.execute("UPDATE books SET bookUrl=?,originName=?,origin='loc_book',type=264,totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=? WHERE bookUrl=?",
                         params![url,filename,dir.chapters.len(),position,dir.chapters[position].title,dir.chapters.last().map(|r|&r.title),now,old])?;
                 } else {
                     if db.query_row(
@@ -885,16 +1223,24 @@ impl Store {
                         return Err("书架中已有同名同作者书籍".into());
                     }
                     let order = store.top_book_order()?;
+                    let mask = options.groups.keys().fold(0_i64, |mask, id| mask | id);
+                    store.confirm_groups(mask, &options.groups)?;
                     db.execute(
                     "INSERT INTO books(bookUrl,originName,name,author,intro,type,totalChapterNum,durChapterTitle,latestChapterTitle,
-                     latestChapterTime,lastCheckTime,durChapterTime,canUpdate,[order]) VALUES(?1,?2,?3,?4,?5,264,?6,?7,?8,?9,?9,?9,0,?10)",
+                     latestChapterTime,lastCheckTime,durChapterTime,canUpdate,[order],[group]) VALUES(?1,?2,?3,?4,?5,264,?6,?7,?8,?9,?9,?9,0,?10,?11)",
                     params![url,filename,dir.title,dir.author,dir.description,dir.chapters.len(),
-                        dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order])?;
+                        dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order,mask])?;
+                    if let Some(archive) = &options.archive_name {
+                        db.execute(
+                            "UPDATE books SET readConfig=json_object('archiveName',?) WHERE bookUrl=?",
+                            (archive, &url),
+                        )?;
+                    }
                 }
                 if let Some(charset) = dir.charset {
                     db.execute(
-                        "UPDATE books SET charset=?,tocUrl=? WHERE bookUrl=?",
-                        (charset, dir.toc_rule.unwrap_or_default(), &url),
+                        "UPDATE books SET charset=?,tocUrl=?,wordCount=? WHERE bookUrl=?",
+                        (charset, dir.toc_rule.unwrap_or_default(), dir.words, &url),
                     )?;
                 }
                 store.insert_entries(&url, &dir.chapters, false)?;
@@ -938,10 +1284,26 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn reindex_text(&self, input: &[u8], change_charset: bool) -> Result<usize> {
-        let (url, key, value): (String, String, String) = serde_json::from_slice(input)?;
+    pub(super) fn reindex_text(&self, input: &[u8], action: &str) -> Result<usize> {
+        let change_charset = action == "changeCharset";
+        let (url, key, value): (String, String, String) = if action == "splitLongChapter" {
+            let (url, key, split): (String, String, bool) = serde_json::from_slice(input)?;
+            let rule = self.db.query_row(
+                "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
+                 json_object('splitLongChapter',json(?))) WHERE bookUrl=? AND origin='loc_book'
+                 RETURNING coalesce(tocUrl,'')",
+                params![split.to_string(), url],
+                |r| r.get(0),
+            )?;
+            (url, key, rule)
+        } else {
+            serde_json::from_slice(input)?
+        };
         self.managed(&url)?;
-        if !url.ends_with(".txt") || value.is_empty() || value.len() > 8192 {
+        if !url.ends_with(".txt")
+            || (value.is_empty() && action != "splitLongChapter")
+            || value.len() > 8192
+        {
             return Err("请选择有效的 TXT 编码或目录规则".into());
         }
         // TXT offsets are in file order. Restore the requested order within the same transaction.
@@ -992,33 +1354,44 @@ impl Store {
             return Err("目录已变更，请重新打开书籍".into());
         }
         let path = Path::new(&url);
-        let (dir, pattern) = if change_charset {
-            let rule: String = db.query_row(
+        let rule: String = if change_charset {
+            db.query_row(
                 "SELECT coalesce(tocUrl,'') FROM books WHERE bookUrl=?",
                 [&url],
                 |r| r.get(0),
-            )?;
-            let patterns = if rule.is_empty() {
-                self.toc_patterns()?
-            } else {
-                vec![rule.clone()]
-            };
-            let dir =
-                Directory::decode_text(path, &patterns, Some(&value), !rule.is_empty(), split)?;
-            let selected = dir.toc_rule.clone().unwrap_or(rule);
-            (dir, selected)
+            )?
+        } else {
+            value.clone()
+        };
+        let patterns = if rule.is_empty() {
+            self.toc_patterns()?
+        } else {
+            vec![rule.clone()]
+        };
+        let dir = if change_charset {
+            Directory::decode_text(path, &patterns, Some(&value), !rule.is_empty(), split)?
         } else {
             let mut dir = Directory::text_chapters(
                 File::open(text_path(path, &href)?)?,
-                std::slice::from_ref(&value),
+                &patterns,
                 &mut offsets,
+                !rule.is_empty(),
                 split,
+                match href.strip_prefix("charset:") {
+                    Some(label) => OriginalText::open(
+                        path,
+                        Encoding::for_label(label.as_bytes()).ok_or("未知文本编码")?,
+                        label == "GB2312",
+                    )?,
+                    None => None,
+                },
             )?;
             for chapter in &mut dir.chapters {
                 chapter.href.clone_from(&href);
             }
-            (dir, value)
+            dir
         };
+        let pattern = dir.toc_rule.unwrap_or(rule);
         let chapters = dir.chapters;
         if chapters
             .iter()
@@ -1069,7 +1442,8 @@ impl Store {
         self.insert_entries(&url, &chapters, true)?;
         db.execute(
             "UPDATE books SET tocUrl=?,totalChapterNum=?,durChapterIndex=?,durChapterPos=?,
-             durChapterTitle=?,latestChapterTitle=?,charset=coalesce(?,charset) WHERE bookUrl=?",
+             durChapterTitle=?,latestChapterTitle=?,charset=coalesce(?,charset),wordCount=?,
+             intro=coalesce(nullif(?,''),intro) WHERE bookUrl=?",
             params![
                 pattern,
                 chapters.len(),
@@ -1078,6 +1452,8 @@ impl Store {
                 chapters[index].title,
                 chapters.last().map(|c| &c.title),
                 dir.charset,
+                dir.words,
+                dir.description,
                 url
             ],
         )?;
@@ -1225,7 +1601,15 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
     let url = path.to_str().unwrap();
     let original = "第一章 山\n一段文字😀\r\n第二章 水\n完。";
     fs::write(&path, original)?;
-    let commit = Store::prepare_import(url.into(), "山水.txt".into(), 100, &[], None, None)?;
+    let commit = Store::prepare_import(
+        url.into(),
+        "山水.txt".into(),
+        100,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?;
     commit(&mut db)?;
     assert!(db.import_target(url).is_err());
     assert!(db.chapter_file(url.into(), 0, "stale", false).is_err());
@@ -1255,6 +1639,37 @@ fn picker_import_preserves_offsets_and_commits_only_complete_books() -> Result<(
 }
 
 #[test]
+fn gb2312_import_preserves_its_own_punctuation_and_rejects_extensions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("book.txt");
+    let mut bytes = vec![b'a'; 32 * 1024 - 1];
+    bytes.extend([0xa1, 0xa4, 0xa1, 0xaa, 0xd6, 0xd0]);
+    fs::write(&path, &bytes)?;
+    let read = |label| Directory::decode_text(&path, &[], Some(label), false, true);
+    let dir = read("GB2312")?;
+    let strict = text_path(&path, &dir.chapters[0].href)?;
+    let expected = format!("{}・―中", "a".repeat(32 * 1024 - 1));
+    assert_eq!(fs::read_to_string(&strict)?, expected);
+    assert_eq!(
+        dir.chapters.last().unwrap().bytes.unwrap().1,
+        expected.len() as u64
+    );
+    let gbk = read("GBK")?;
+    let copy = text_path(&path, &gbk.chapters[0].href)?;
+    assert_ne!(copy, strict);
+    assert!(fs::read_to_string(copy)?.ends_with("·—中"));
+    assert_eq!(fs::read(&path)?, bytes);
+    for invalid in [vec![0x81, 0x40], vec![0xd6], vec![0xa1, 0x0a], vec![0x80]] {
+        fs::write(&path, invalid)?;
+        assert!(read("GB2312").is_err());
+    }
+    assert_eq!(fs::read_to_string(strict)?, expected);
+    fs::write(&path, "\u{feff}正文")?;
+    assert!(read("UTF-16").is_err());
+    Ok(())
+}
+
+#[test]
 fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("funread.db");
@@ -1266,7 +1681,15 @@ fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> 
     let text = "第一章 雨\n清晨的小路。\n第二章 风\n回家。";
     let bytes = encoding_rs::GBK.encode(text).0;
     fs::write(&path, &bytes)?;
-    Store::prepare_import(url.into(), "雨.txt".into(), 1, &[], None, None)?(&mut store)?;
+    Store::prepare_import(
+        url.into(),
+        "雨.txt".into(),
+        1,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
     let args = serde_json::to_vec(&(url, format!("{url}#0"), "GBK"))?;
     store.application("changeCharset", &args)?;
     let key: String = store
@@ -1298,7 +1721,15 @@ fn check_txt_rule(reversed: bool) -> Result<()> {
     let first = "第一章 山\n😀\r\n";
     let text = format!("{first}第二章 水\n尾声\n完。");
     fs::write(&path, &text)?;
-    Store::prepare_import(url.into(), "山水.txt".into(), 100, &[], None, None)?(&mut store)?;
+    Store::prepare_import(
+        url.into(),
+        "山水.txt".into(),
+        100,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
     store.db.execute_batch(
         "UPDATE books SET durChapterIndex=1,durChapterPos=2;
          INSERT INTO bookmarks SELECT 9,name,author,1,3,'第二章 水','水','笔记' FROM books;",
@@ -1361,6 +1792,7 @@ fn reconnect_legacy_document_preserves_progress_and_rolls_back_incomplete_files(
             &[],
             None,
             Some(["content://old".into(), "山水".into(), "".into()]),
+            ImportOptions::default(),
         )
     };
     fs::write(&file, "第一章 山\n一段文字")?;
@@ -1414,7 +1846,15 @@ fn split_long_txt_round_trip_preserves_utf16_positions() -> Result<()> {
     let url = path.to_str().unwrap();
     let text = format!("第一章 山\n{}第二章 水\n尾声", "山😀水\n".repeat(11000));
     fs::write(&path, &text)?;
-    Store::prepare_import(url.into(), "长篇.txt".into(), 100, &[], None, None)?(&mut store)?;
+    Store::prepare_import(
+        url.into(),
+        "长篇.txt".into(),
+        100,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
     store.db.execute_batch(
         "UPDATE books SET tocUrl='^第',durChapterIndex=1,durChapterPos=8;
          INSERT INTO bookmarks SELECT 9,name,author,1,10,'山','水','笔记' FROM books;",
@@ -1433,5 +1873,403 @@ fn split_long_txt_round_trip_preserves_utf16_positions() -> Result<()> {
         assert_eq!(saved, if split { (1, 8, 1, 10) } else { (0, 13, 0, 15) });
     }
     assert_eq!(fs::read_to_string(path)?, text);
+    Ok(())
+}
+
+#[test]
+fn gbk_reindex_uses_original_threshold_and_preserves_progress_and_bookmarks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("funread.db");
+    let mut store = Store::open(db.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    let dir = root.path().join("books/local");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("book.txt");
+    let url = path.to_str().unwrap();
+    let first = format!("第一章\n{}\n", "春天的山".repeat(12_799));
+    assert_eq!(encoding_rs::GBK.encode(&first).0.len(), 102_400);
+    assert!(first.len() > 102_400);
+    let text = format!("{first}第二章 水\n{}第三章 雪\n完", "甲乙\n".repeat(22_000));
+    let bytes = encoding_rs::GBK.encode(&text).0;
+    fs::write(&path, &bytes)?;
+    Store::prepare_import(
+        url.into(),
+        "长篇.txt".into(),
+        1,
+        &["^第".into()],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
+    let key = |store: &Store| -> Result<String> {
+        Ok(store
+            .db
+            .query_row("SELECT url FROM chapters WHERE [index]=0", [], |r| r.get(0))?)
+    };
+    let check = |store: &Store| -> Result<()> {
+        let first_key = key(store)?;
+        assert_eq!(
+            store.chapter_file(url.into(), 0, &first_key, false)?()?.0,
+            first
+        );
+        let (title, words, part): (String, String, String) = store.db.query_row(
+            "SELECT title,wordCount,url FROM chapters WHERE [index]=2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(title, "第二章 水(1)");
+        assert_eq!(words, "6144字");
+        let body = store.chapter_file(url.into(), 2, &part, false)?()?.0;
+        assert_eq!(body, format!("\n{}甲乙", "甲乙\n".repeat(2047)));
+        Ok(())
+    };
+    check(&store)?;
+    store.db.execute_batch(
+        "UPDATE books SET durChapterIndex=3,durChapterPos=17;
+         INSERT INTO bookmarks SELECT 9,name,author,3,18,'第二章 水(2)','乙','笔记' FROM books;",
+    )?;
+    for (action, value) in [
+        ("reindexText", serde_json::json!("^第")),
+        ("splitLongChapter", serde_json::json!(false)),
+        ("changeCharset", serde_json::json!("GBK")),
+        ("splitLongChapter", serde_json::json!(true)),
+    ] {
+        store.application(action, &serde_json::to_vec(&(url, key(&store)?, &value))?)?;
+        let saved: (usize, usize, usize, usize) = store.db.query_row(
+            "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if action == "reindexText" || value == true {
+            check(&store)?;
+            assert_eq!(saved, (3, 17, 3, 18));
+        } else {
+            assert_eq!(saved, (1, 6144 + 5 + 17, 1, 6144 + 5 + 18));
+        }
+    }
+    let bad = serde_json::to_vec(&(url, key(&store)?, "UTF-8"))?;
+    assert!(store.application("changeCharset", &bad).is_err());
+    check(&store)?;
+    assert_eq!(fs::read(&path)?, bytes.as_ref());
+    Ok(())
+}
+
+#[test]
+fn utf16_long_chapters_split_inside_shorter_utf8_copy_without_losing_surrogates() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("book.txt");
+    let text = format!("Chapter 1\n{}", "a😀b\n".repeat(11_000));
+    assert!(text.len() < 102_400);
+    for le in [true, false] {
+        let bytes: Vec<u8> = std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(|unit| {
+                if le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                }
+            })
+            .collect();
+        fs::write(&path, bytes)?;
+        let dir = Directory::decode_text(&path, &["^Chapter".into()], Some("UTF-16"), true, true)?;
+        let chapters = &dir.chapters;
+        assert_eq!(chapters[0].title, "Chapter 1");
+        assert_eq!(chapters[1].title, "Chapter 1(1)");
+        assert_eq!(chapters[1].words.as_deref(), Some("5120字"));
+        let mut cursor = 0;
+        let mut units = 0;
+        for entry in chapters {
+            let (start, end) = entry.bytes.unwrap();
+            assert_eq!(start, cursor);
+            assert_eq!(entry.units, units);
+            units += text[start as usize..end as usize].encode_utf16().count() as u64;
+            cursor = end;
+        }
+        assert_eq!(cursor, text.len() as u64);
+    }
+    Ok(())
+}
+
+#[test]
+fn gb18030_plain_chapters_keep_the_block_number_and_unbroken_scalars() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("book.txt");
+    let text = format!("a{}", "😀".repeat(130_000));
+    fs::write(&path, encoding_rs::GB18030.encode(&text).0)?;
+    let dir = Directory::decode_text(&path, &[], Some("GB18030"), false, true)?;
+    assert_eq!(dir.chapters.len(), 2);
+    let offset = dir.chapters[0].bytes.unwrap().1;
+    assert_eq!(dir.chapters[0].title, "第1章(1)");
+    assert_eq!(dir.chapters[1].title, "第2章(1)");
+    assert!(text.is_char_boundary(offset as usize));
+    assert_eq!(dir.chapters[1].bytes, Some((offset, text.len() as u64)));
+    assert_eq!(dir.chapters[1].words.as_deref(), Some("4002字"));
+    Ok(())
+}
+
+#[test]
+fn automatic_rule_uses_original_byte_window_and_skips_invalid_rules() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("book.txt");
+    let text = format!("{}\nChapter 1\n正文", "雪".repeat(180_000));
+    let rules = ["[".to_owned(), "^Chapter .+$".to_owned()];
+    fs::write(&path, encoding_rs::GBK.encode(&text).0)?;
+    let gbk = Directory::decode_text(&path, &rules, Some("GBK"), false, false)?;
+    assert_eq!(gbk.toc_rule.as_ref(), rules.get(1));
+    assert_eq!(gbk.chapters[1].title, "Chapter 1");
+    assert_eq!(gbk.chapters[1].bytes.unwrap().0, 540_001);
+    assert!(Directory::decode_text(&path, &rules[..1], Some("GBK"), true, true).is_err());
+    let text = format!("{}\nChapter 1\n正文", "x".repeat(260_000));
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    fs::write(&path, bytes)?;
+    let utf16 = Directory::decode_text(&path, &rules, Some("UTF-16LE"), false, false)?;
+    assert!(utf16.toc_rule.is_none());
+    assert!(
+        utf16
+            .chapters
+            .iter()
+            .all(|entry| entry.title != "Chapter 1")
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_txt_rule_accepts_one_match_and_marks_only_empty_nonfinal_volumes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("book.txt");
+    let intro = format!("{}😀\n", "春".repeat(499));
+    let one = format!("{intro}【开卷】\n字");
+    fs::write(&path, &one)?;
+    let rule = r"^【.*】$".to_owned();
+    let dir = Directory::text(&path, std::slice::from_ref(&rule))?;
+    assert_eq!(dir.description, "春".repeat(499));
+    assert_eq!(dir.toc_rule.as_ref(), Some(&rule));
+    assert_eq!(dir.words, Some(format!("{}字", one.encode_utf16().count())));
+    assert_eq!(dir.chapters[0].title, "前言");
+    assert_eq!(dir.chapters[1].title, "【开卷】");
+    let text = "\n第一卷\n　 \n第一章\n正文\n第二章";
+    fs::write(&path, text)?;
+    let dir = Directory::text(&path, &["^第".into()])?;
+    let volumes: Vec<_> = dir.chapters.iter().map(|entry| entry.volume).collect();
+    assert_eq!(volumes, [true, false, false]);
+    assert_eq!(dir.chapters[0].bytes.unwrap().0, 0);
+    Ok(())
+}
+
+#[test]
+fn split_long_chapter_without_saved_rule_preserves_text_and_rolls_back_stale_changes() -> Result<()>
+{
+    for headings in [true, false] {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("funread.db");
+        let mut store = Store::open(file.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+        let dir = root.path().join("books/local");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("book.txt");
+        let url = path.to_str().unwrap();
+        let title = if headings { "第一章\n" } else { "" };
+        let text = format!("{title}{}", "山😀水\n".repeat(11_000));
+        fs::write(&path, &text)?;
+        Store::prepare_import(
+            url.into(),
+            "书.txt".into(),
+            1,
+            &[],
+            None,
+            None,
+            ImportOptions::default(),
+        )?(&mut store)?;
+        let initial: (String, String, usize) = store.db.query_row(
+            "SELECT tocUrl,wordCount,totalChapterNum FROM books",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(initial.0, "");
+        assert_eq!(initial.1, "5.5万字");
+        assert!(initial.2 > 1);
+        store.db.execute_batch(
+            "UPDATE books SET durChapterIndex=1,durChapterPos=7;
+             INSERT INTO bookmarks SELECT 11,name,author,1,8,'小节','山','笔记' FROM books;",
+        )?;
+        for split in [false, true] {
+            let key: String =
+                store
+                    .db
+                    .query_row("SELECT url FROM chapters WHERE [index]=0", [], |row| {
+                        row.get(0)
+                    })?;
+            store.application("splitLongChapter", &serde_json::to_vec(&(url, key, split))?)?;
+            let stale = serde_json::to_vec(&(url, "已失效", !split))?;
+            assert!(store.application("splitLongChapter", &stale).is_err());
+            let saved: (bool, usize, usize, usize, usize, usize) = store.db.query_row(
+                "SELECT json_extract(readConfig,'$.splitLongChapter'),totalChapterNum,
+                 durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+            if !split && headings {
+                assert_eq!(saved, (false, 1, 0, 10, 0, 11));
+            } else {
+                assert_eq!(saved, (split, initial.2, 1, 7, 1, 8));
+            }
+        }
+        assert_eq!(fs::read_to_string(path)?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn local_import_uses_android_filename_patterns_and_embedded_metadata_first() {
+    for (stem, title, author) in [
+        ("《雪山》作者：甲 著", "雪山", "甲"),
+        ("甲《雪山》", "雪山", "甲"),
+        ("雪山 作者：甲 著", "雪山", "甲"),
+        ("雪山 by 甲", "雪山", "甲"),
+        ("雪山 甲 著", "雪山", "甲"),
+        ("人间.一页", "人间.一页", ""),
+    ] {
+        let mut directory = Directory::default();
+        directory.title_from_name(&format!("{stem}.txt"), None);
+        assert_eq!(directory.title, title);
+        assert_eq!(directory.author, author);
+    }
+    let mut directory = Directory {
+        title: "内嵌标题".into(),
+        ..Directory::default()
+    };
+    directory.title_from_name(
+        "《旧标题》作者：甲.epub",
+        Some(&["脚本标题".into(), "乙".into()]),
+    );
+    assert_eq!(directory.title, "内嵌标题");
+    assert_eq!(directory.author, "乙");
+}
+
+#[test]
+fn import_options_apply_charset_and_group_snapshot_atomically() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("books/local/book.txt");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    store.db.execute_batch(
+        "INSERT INTO book_groups(groupId,groupName,[order]) VALUES
+      (1,'古籍',1),(-9223372036854775808,'收藏',2);",
+    )?;
+    let raw = encoding_rs::GBK.encode("初春\n山间小路").0;
+    fs::write(&path, raw)?;
+    let prepare = |charset: &str| {
+        let settings: ImportOptions = serde_json::from_value(serde_json::json!({
+            "credits":["山中","乙"], "charset": charset, "groups":{"1":"古籍","-9223372036854775808":"收藏"}
+        }))?;
+        Store::prepare_import(
+            path.to_str().unwrap().into(),
+            "乙-山中.txt".into(),
+            1,
+            &[],
+            None,
+            None,
+            settings,
+        )
+    };
+    assert!(prepare("UTF-8").is_err());
+    let commit = prepare("GBK")?;
+    store.db.execute(
+        "UPDATE book_groups SET groupName='其他' WHERE groupId=1",
+        [],
+    )?;
+    assert!(commit(&mut store).is_err());
+    assert!(!store.db.prepare("SELECT 1 FROM books")?.exists([])?);
+    store.db.execute(
+        "UPDATE book_groups SET groupName='古籍' WHERE groupId=1",
+        [],
+    )?;
+    prepare("GBK")?(&mut store)?;
+    assert!(store.db.prepare("SELECT 1 FROM books WHERE name='山中' AND author='乙' AND originName='乙-山中.txt' AND charset='GBK' AND [group]=?")?.exists([i64::MIN | 1])?);
+    Ok(())
+}
+#[test]
+fn remote_reimport_rechecks_revision_and_preserves_progress_marks_and_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let make = |name: &str| -> Result<String> {
+        let dir = root.path().join("books").join(name);
+        fs::create_dir_all(&dir)?;
+        Ok(dir.join("book.txt").to_str().unwrap().to_owned())
+    };
+    let old = make("old")?;
+    let next = make("new")?;
+    fs::write(&old, "第一章 山\n山\n第二章 水\n文")?;
+    fs::write(&next, "第一章 山\n新\n第二章 河\n河\n第二章 水\n新版")?;
+    Store::prepare_import(
+        old.clone(),
+        "山水.txt".into(),
+        10,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
+    store.db.execute_batch(
+        "UPDATE books SET durChapterIndex=1,durChapterTitle='第二章 水',durChapterPos=2,
+         readConfig='{\"reverseToc\":true}';
+         INSERT INTO bookmarks SELECT 99,name,author,1,1,'第二章 水','文','笔记' FROM books;",
+    )?;
+    store.reverse_entries(&old)?;
+    let reimport = |revision: Option<i64>, filename: &str| {
+        Store::prepare_import(
+            next.clone(),
+            filename.into(),
+            30,
+            &[],
+            None,
+            Some([old.clone(), "山水".into(), String::new()]),
+            ImportOptions {
+                remote_revision: revision,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(reimport(None, "山水.txt")?(&mut store).is_err());
+    assert!(reimport(Some(9), "山水.txt")?(&mut store).is_err());
+    assert!(reimport(Some(10), "无关.txt")?(&mut store).is_err());
+    let key = format!("{old}#1");
+    let edit = serde_json::to_vec(&(&old, 0, &key, (), "修改", ()))?;
+    store.application("editChapter", &edit)?;
+    assert!(reimport(Some(10), "山水.txt")?(&mut store).is_err());
+    assert_eq!(store.chapter_edit(&old, 0, &key)?.as_deref(), Some("修改"));
+    let clear = serde_json::to_vec(&(&old, 0, &key, "修改", (), ()))?;
+    store.application("editChapter", &clear)?;
+    reimport(Some(10), "山水.txt")?(&mut store)?;
+    assert!(
+        store
+            .db
+            .prepare(
+                "SELECT 1 FROM books,bookmarks WHERE bookUrl=? AND totalChapterNum=3
+             AND durChapterIndex=0 AND durChapterTitle='第二章 水' AND durChapterPos=2
+             AND chapterIndex=0 AND chapterPos=1 AND content='笔记'",
+            )?
+            .exists([&next])?
+    );
+    assert!(store.reversed_toc(&next)?);
+    assert_eq!(fs::read_to_string(old)?, "第一章 山\n山\n第二章 水\n文");
     Ok(())
 }

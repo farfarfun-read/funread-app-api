@@ -12,6 +12,13 @@ use std::{
 use tempfile::TempDir;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+const ANDROID_CONFIGS: [&str; 4] = [
+    "readConfig",
+    "shareReadConfig",
+    "themeConfig",
+    "directLinkUploadRule",
+];
+
 const TABLES: &[&str] = &[
     "book_groups",
     "book_sources",
@@ -106,6 +113,7 @@ pub(crate) struct Snapshot {
     settings: Value,
     android_pending: Option<usize>,
     edits: HashMap<String, HashMap<i32, String>>,
+    renames: HashMap<String, HashMap<i32, String>>,
 }
 
 impl Store {
@@ -153,7 +161,7 @@ impl Store {
                 .as_str()
                 .or_else(|| settings["xml"].as_str())
                 .ok_or("无效偏好设置")?;
-            for key in ["readConfig", "shareReadConfig", "themeConfig"] {
+            for key in ANDROID_CONFIGS {
                 if let Some(value) = settings.get(key) {
                     let bytes = serde_json::to_vec(value)?;
                     if bytes.len() > 1024 * 1024 {
@@ -181,22 +189,31 @@ impl Store {
                 }
             }
             // Only export user edits tied to live chapters. Other cache entries can contain credentials.
-            let mut edits = BTreeMap::<String, BTreeMap<i32, String>>::new();
-            let mut stmt = self.db.prepare(
-            "SELECT c.bookUrl,c.[index],t.value FROM chapters c JOIN caches t
-             ON t.key='edit:text:' || length(CAST(c.bookUrl AS BLOB)) || ':' || c.bookUrl || ':' || c.url",
-        )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                edits
-                    .entry(row.get(0)?)
-                    .or_default()
-                    .insert(row.get(1)?, row.get(2)?);
-            }
-            let metadata = serde_json::to_vec(&serde_json::json!({
+            let chapter_changes = |kind: &str| -> Result<_> {
+                let mut changes = BTreeMap::<String, BTreeMap<i32, String>>::new();
+                let mut stmt = self.db.prepare(
+                    "SELECT c.bookUrl,c.[index],t.value FROM chapters c
+                     JOIN books b ON b.bookUrl=c.bookUrl AND (b.type & 1024)=0
+                     JOIN caches t ON t.key=?1 || ':text:' || length(CAST(c.bookUrl AS BLOB)) || ':' || c.bookUrl || ':' || c.url",
+                )?;
+                let mut rows = stmt.query([kind])?;
+                while let Some(row) = rows.next()? {
+                    changes
+                        .entry(row.get(0)?)
+                        .or_default()
+                        .insert(row.get(1)?, row.get(2)?);
+                }
+                Ok(changes)
+            };
+            let edits = chapter_changes("edit")?;
+            let renames = chapter_changes("rename")?;
+            let mut manifest = serde_json::json!({
                 "schema":self.catalog.version,"settings":settings,"edits":edits
-            }))?;
-            ("manifest.json", metadata)
+            });
+            if !renames.is_empty() {
+                manifest["renames"] = serde_json::to_value(renames)?;
+            }
+            ("manifest.json", serde_json::to_vec(&manifest)?)
         };
         if size + metadata.len() as u64 > LIMIT {
             return Err("备份元数据过大".into());
@@ -367,9 +384,14 @@ impl Store {
             Some(value) => serde_json::from_value(value.take())?,
             None => HashMap::new(),
         };
+        let renames = match metadata.get_mut("renames") {
+            Some(value) => serde_json::from_value(value.take())?,
+            None => HashMap::new(),
+        };
         Ok(Snapshot {
             android_pending: None,
             edits,
+            renames,
             data,
             local,
             settings: if skip("settings") {
@@ -453,18 +475,35 @@ impl Store {
                             .edits
                             .get_mut(old)
                             .and_then(|edits| edits.remove(&n));
+                        let previous = snapshot
+                            .renames
+                            .get_mut(old)
+                            .and_then(|titles| titles.remove(&n));
                         if let Some((_, new)) = snapshot.local.get(old) {
                             row[owner] = new.clone().into();
                             row[index(names, "url")?] = format!("{new}#{n}").into();
                         }
-                        if let Some(body) = edit {
+                        if edit.is_some() || previous.is_some() {
+                            // Replay the rename through the normal edit transaction so a
+                            // future directory refresh still recognizes a manual title.
+                            let rename = if let Some(before) = previous {
+                                if before.trim().is_empty() || before.len() > 4096 {
+                                    return Err("备份中的原章节标题无效".into());
+                                }
+                                let title = index(names, "title")?;
+                                let after = field(&row, title)?.to_owned();
+                                row[title] = before.clone().into();
+                                Some((before, after))
+                            } else {
+                                None
+                            };
                             let input = serde_json::to_vec(&(
                                 field(&row, owner)?,
                                 n,
                                 field(&row, index(names, "url")?)?,
                                 Value::Null,
-                                body,
-                                Value::Null,
+                                edit,
+                                rename,
                             ))?;
                             if stmt.execute(params_from_iter(arguments(row)?))? != 1 {
                                 return Err("修改过的章节已存在".into());
@@ -576,9 +615,22 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
             })?,
         23
     );
-    let write = store.snapshot(Value::from("<map/>"), true)?;
+    let rule = serde_json::json!({
+        "uploadUrl":"https://example.invalid/upload",
+        "downloadUrlRule":"$.msg","summary":"example","compress":true
+    });
+    let write = store.snapshot(
+        serde_json::json!({"xml":"<map/>","directLinkUploadRule":rule}),
+        true,
+    )?;
     let exported: Value = serde_json::from_str(&write()?)?;
-    let copy = Store::prepare_snapshot(root, exported[0].as_str().unwrap(), &[])?;
+    let path = exported[0].as_str().unwrap();
+    let (_, names) = Store::open_snapshot(&root, path)?;
+    assert!(names.contains("directLinkUploadRule.json"));
+    let without = Store::prepare_snapshot(root.clone(), path, &["settings".into()])?;
+    assert!(without.settings.get("directLinkUploadRule").is_none());
+    let copy = Store::prepare_snapshot(root, path, &[])?;
+    assert_eq!(copy.settings["directLinkUploadRule"], rule);
     assert_eq!(copy.data["search_keywords"].len(), 2);
     assert_eq!(copy.data["books"].len(), 2);
     let mut target = Store::open(":memory:", true, "zh_CN", str::cmp)?;
@@ -591,6 +643,63 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
             })?,
         23
     );
+    Ok(())
+}
+
+#[test]
+fn snapshot_keeps_only_live_chapter_edits_and_manual_titles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("library.db");
+    let mut store = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    store.db.execute_batch(
+        "INSERT INTO books(bookUrl,origin,name,type,totalChapterNum)
+         VALUES('书','s','book',8,2),('preview','s','trial',1032,1);
+         INSERT INTO chapters(bookUrl,[index],url,title,baseUrl,isVolume,isVip,isPay)
+         VALUES('书',0,'k','first','',0,0,0),('书',1,'j','second','',0,0,0),
+               ('preview',0,'m','trial','',0,0,0);
+         INSERT INTO caches VALUES('rename:text:3:书:orphan','ignore',0)",
+    )?;
+    store.application(
+        "editChapter",
+        r#"["书",0,"k",null,null,["first","changed"]]"#.as_bytes(),
+    )?;
+    store.application(
+        "editChapter",
+        r#"["书",1,"j",null,"custom",["second","edited"]]"#.as_bytes(),
+    )?;
+    store.application(
+        "editChapter",
+        br#"["preview",0,"m",null,"skip",["trial","skip"]]"#,
+    )?;
+    let result: Value = serde_json::from_str(&store.snapshot(serde_json::json!({}), false)?()?)?;
+    let copy = Store::prepare_snapshot(store.backup_root()?, result[0].as_str().unwrap(), &[])?;
+    assert_eq!(copy.renames.len(), 1);
+    assert_eq!(copy.renames["书"].len(), 2);
+    assert_eq!(copy.edits.len(), 1);
+    assert_eq!(copy.edits["书"].len(), 1);
+    let mut target = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    target.restore_snapshot(copy)?;
+    assert_eq!(target.chapter_edit("书", 0, "k")?, None);
+    assert_eq!(
+        target.chapter_edit("书", 1, "j")?.as_deref(),
+        Some("custom")
+    );
+    assert!(
+        target
+            .db
+            .prepare("SELECT 1 FROM caches WHERE key='rename:text:3:书:k' AND value='first'")?
+            .exists([])?
+    );
+    target.application(
+        "editChapter",
+        r#"["书",1,"j","custom",null,["edited","second"]]"#.as_bytes(),
+    )?;
+    assert!(target.has_chapter_edits("书")?);
+    target.application(
+        "editChapter",
+        r#"["书",0,"k",null,null,["changed","first"]]"#.as_bytes(),
+    )?;
+    assert!(!target.has_chapter_edits("书")?);
     Ok(())
 }
 

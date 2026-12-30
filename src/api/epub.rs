@@ -25,6 +25,78 @@ fn paragraphs(text: &str, space: impl Fn(char) -> bool + Copy) -> String {
     html
 }
 
+type IllustrationResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+// A private-use code point keeps digit and letter replacement rules out of image indices.
+const IMAGE_MARKER: u32 = 0xf0000;
+
+pub(crate) fn illustrations(
+    body: &str,
+    offsets: &[usize],
+    inline: bool,
+    mut path: impl FnMut(usize, usize) -> IllustrationResult<String>,
+) -> IllustrationResult<(String, Vec<String>)> {
+    let mut text = String::with_capacity(body.len());
+    let mut images = Vec::new();
+    let mut chars = body.chars();
+    let (mut units, mut line) = (0, 0);
+    for (index, &offset) in offsets.iter().enumerate() {
+        while units < offset {
+            let ch = chars.next().ok_or("章节插图位置越界")?;
+            text.push(ch);
+            units += ch.len_utf16();
+            line += usize::from(ch == '\n');
+        }
+        if units != offset {
+            return Err("章节插图位置无效".into());
+        }
+        images.push(path(index, line)?);
+        if inline {
+            if index >= 0xfffe {
+                return Err("章节插图过多".into());
+            }
+            text.push('\0');
+            text.push(char::from_u32(IMAGE_MARKER + index as u32).ok_or("章节插图编号无效")?);
+            text.push('\0');
+        }
+    }
+    text.extend(chars);
+    Ok((text, images))
+}
+
+pub(crate) fn chapter(model: &str, title: &str, body: &str, images: &[String]) -> Option<String> {
+    use funread_app_core::epub_write::escape;
+    let mut lines = String::new();
+    for line in body.lines() {
+        let line = line.trim();
+        let mut parts = line.split('\0');
+        let start = lines.len();
+        lines.push_str(&escape(parts.next()?));
+        while let Some(index) = parts.next() {
+            if index.len() != 4 {
+                return None;
+            }
+            let id = (index.chars().next()? as u32).checked_sub(IMAGE_MARKER)?;
+            let path = images.get(id as usize)?;
+            let rest = parts.next()?;
+            if !path.is_empty() {
+                lines.push_str(&format!(r#"<img src="../{}" alt=""/>"#, escape(path)));
+            }
+            lines.push_str(&escape(rest));
+        }
+        // paragraphs() closes a single-image tag, inline images close themselves.
+        if lines[start..]
+            .strip_prefix("<img ")
+            .and_then(|img| img.strip_suffix("/>"))
+            .is_some_and(|attrs| !attrs.contains('>'))
+        {
+            lines.remove(lines.len() - 2);
+        }
+        lines.push('\n');
+    }
+    render(model, &[escape(title), lines], true)
+}
+
 pub fn render(model: &str, fields: &[String], unicode: bool) -> Option<String> {
     let space = |c: char| c.is_whitespace() && (unicode || c.is_ascii());
     match fields {
@@ -144,6 +216,43 @@ pub fn plan(text: &str, count: i32, size: i32) -> Option<ExportPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_chapters_keep_utf16_offsets_without_exposing_untrusted_markup() {
+        let (text, images) = illustrations(
+            "甲😀乙\n\n<video/>",
+            &[3, 3, 5, 5, 6],
+            true,
+            |i, line| {
+                assert_eq!(line, [0, 0, 1, 1, 2][i]);
+                Ok(if i < 3 {
+                    format!("Images/{i}.jpg")
+                } else {
+                    String::new()
+                })
+            },
+        )
+        .unwrap();
+        let html = chapter(
+            "<html><h1>{title}</h1>{content}</html>",
+            "🔒第1章 月&山",
+            &text.replace('甲', "甲方").replace(['0', '1', '2'], ""),
+            &images,
+        )
+        .unwrap();
+        let doc = roxmltree::Document::parse(&html).unwrap();
+        assert!(html.contains("甲方😀<img"));
+        assert!(html.contains("duokan-image-single"));
+        assert!(html.contains("&lt;video/&gt;"));
+        assert!(!html.contains('🔒'));
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("img")).count(),
+            3
+        );
+        assert!(illustrations("😀", &[1], false, |_, _| Ok(String::new())).is_err());
+        assert!(illustrations("甲", &[2], true, |_, _| Ok(String::new())).is_err());
+        assert!(chapter("{content}", "", "\0x\0", &images).is_none());
+    }
 
     #[test]
     fn exported_image_offsets_are_per_line_and_use_utf16() {

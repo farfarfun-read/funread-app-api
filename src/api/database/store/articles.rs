@@ -37,6 +37,23 @@ fn blank(text: &str) -> bool {
 }
 
 impl Store {
+    pub(super) fn history_article(&self, input: &[u8]) -> Result<Vec<u8>> {
+        let (link,): (String,) = serde_json::from_slice(input)?;
+        // Android's history only stores a link. Never guess which source owns a shared link.
+        let mut stmt = self.db.prepare_cached(
+            "WITH candidates AS (
+                 SELECT origin,sort,title,link,pubDate,description,content,image,[group],variable,1 AS starred
+                 FROM rssStars WHERE link=?1
+                 UNION ALL
+                 SELECT origin,sort,title,link,pubDate,description,content,image,[group],variable,0
+                 FROM rssArticles WHERE link=?1
+             )
+             SELECT * FROM candidates WHERE (SELECT count(DISTINCT origin) FROM candidates)=1
+             ORDER BY starred DESC LIMIT 1",
+        )?;
+        Self::read_rows(&mut stmt, [link], true)
+    }
+
     pub(crate) fn article_rows(&self, origin: &str, sort: &str) -> Result<String> {
         let mut stmt = self
             .db
@@ -62,7 +79,7 @@ impl Store {
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
         let mut existing = self.db.prepare_cached(
-            "SELECT pubDate, variable, description FROM rssArticles WHERE origin=? AND link=?",
+            "SELECT pubDate, variable, description, title, content FROM rssArticles WHERE origin=? AND link=?",
         )?;
         for mut row in page.items {
             if blank(&row.link) || !seen.insert(row.link.clone()) {
@@ -75,12 +92,17 @@ impl Store {
                 .query_row((&row.origin, &row.link), |old| {
                     let date: Option<String> = old.get(0)?;
                     let variable: Option<String> = old.get(1)?;
-                    if page.after.is_none()
-                        && row.description.as_deref().is_none_or(blank)
-                        && date == row.pub_date
-                        && variable == row.variable
-                    {
-                        row.description = old.get(2)?;
+                    if page.after.is_none() && date == row.pub_date && variable == row.variable {
+                        let description: Option<String> = old.get(2)?;
+                        if row.description.as_deref().is_none_or(blank) {
+                            row.description.clone_from(&description);
+                        }
+                        if row.content.as_deref().is_none_or(blank)
+                            && row.description == description
+                            && row.title == old.get::<_, String>(3)?
+                        {
+                            row.content = old.get(4)?;
+                        }
                     }
                     Ok(())
                 })
@@ -135,6 +157,75 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_refresh_preserves_matching_bodies_and_favorites_after_clear() -> Result<()> {
+        let mut s = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        s.db.execute_batch(
+            "INSERT INTO rssSources(sourceUrl,sourceName,sourceIcon,enabled,singleUrl,articleStyle,lastUpdateTime)
+             VALUES ('feed','Feed','',1,0,0,10)",
+        )?;
+        let page = |title: &str, description: &str, content: &str| {
+            serde_json::to_vec(&json!({
+                "origin":"feed","revision":10,"sort":"s","now":10,"paged":true,
+                "items":[{"origin":"feed","sort":"s","link":"a","read":false,
+                "group":"Reading","description":description,"title":title,"content":content}]
+            }))
+        };
+        let body = |store: &Store| {
+            store
+                .db
+                .query_row("SELECT content FROM rssArticles", [], |row| {
+                    row.get::<_, String>(0)
+                })
+        };
+        s.application("subscribe", &page("A", "preview", "")?)?;
+        s.application("articleContent", br#"["feed","a",10,"saved"]"#)?;
+        s.application("subscribe", &page("A", "preview", "")?)?;
+        assert_eq!(body(&s)?, "saved");
+        s.application("subscribe", &page("A", "preview", "new")?)?;
+        assert_eq!(body(&s)?, "new");
+        s.application("subscribe", &page("A", "changed", "")?)?;
+        assert_eq!(body(&s)?, "");
+        s.application("articleContent", br#"["feed","a",10,"saved"]"#)?;
+        s.application("subscribe", &page("B", "changed", "")?)?;
+        assert_eq!(body(&s)?, "");
+        s.application("starArticle", br#"["feed","a",123]"#)?;
+        let history = |s: &Store| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&s.history_article(br#"["a"]"#)?)?)
+        };
+        assert_eq!(history(&s)?[1][8], "Reading");
+        s.application(
+            "editFavorite",
+            br#"["favorite","new group",124,"feed","a"]"#,
+        )?;
+        assert_eq!(history(&s)?[1][2], "favorite");
+        s.application("clearArticles", br#"["feed",10,0]"#)?;
+        s.application("articleContent", br#"["feed","a",10,"refreshed"]"#)?;
+        assert!(
+            s.application("articleContent", br#"["feed","a",9,"stale"]"#)
+                .is_err()
+        );
+        assert_eq!(history(&s)?[1][6], "refreshed");
+        s.application("saveVariable", br#"["feed","","today"]"#)?;
+        assert!(
+            s.application("articleContent", br#"["feed","a",10,"stale",null,""]"#)
+                .is_err()
+        );
+        let mut stale: serde_json::Value = serde_json::from_slice(&page("A", "old", "")?)?;
+        stale["sourceVariable"] = json!("");
+        assert!(
+            s.application("subscribe", &serde_json::to_vec(&stale)?)
+                .is_err()
+        );
+        assert_eq!(history(&s)?[1][6], "refreshed");
+        s.db.execute_batch(
+            "INSERT INTO rssArticles(origin,sort,title,link,[order],read)
+             VALUES ('other','s','ambiguous','a',9,0)",
+        )?;
+        assert_eq!(history(&s)?.as_array().unwrap().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn page_merge_preserves_cached_bodies_only_for_unchanged_articles() -> Result<()> {

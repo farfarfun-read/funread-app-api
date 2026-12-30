@@ -1,4 +1,4 @@
-use super::{Result, Store};
+use super::{Result, Store, bookshelf};
 use crate::api::{
     books,
     progress::{self, Action, BookProgress},
@@ -24,7 +24,14 @@ struct Book {
 
 impl Store {
     pub(super) fn remote_progress(&self, input: &[u8], preview: bool) -> Result<Vec<u8>> {
-        let (book, remote, now): (Book, Option<String>, i64) = serde_json::from_slice(input)?;
+        #[derive(Deserialize)]
+        struct Request(
+            Book,
+            Option<String>,
+            i64,
+            #[serde(default)] Option<bookshelf::Day>,
+        );
+        let Request(book, remote, now, reader_day) = serde_json::from_slice(input)?;
         let chapters = self.db.query_row(
             &self.catalog.queries["BookChapter.getChapterCount"],
             [&book.book_url],
@@ -70,6 +77,23 @@ impl Store {
         }
         if decision == Action::Notify {
             let row = remote.ok_or("远程进度缺失")?;
+            if let Some(today) = reader_day {
+                let visible = self.db.query_row(
+                    "SELECT totalChapterNum, readConfig FROM books WHERE bookUrl=?",
+                    [&book.book_url],
+                    |r| {
+                        Ok(bookshelf::visible(
+                            r.get(0)?,
+                            chapters,
+                            r.get_ref(1)?.as_str_or_null()?,
+                            today,
+                        ))
+                    },
+                )?;
+                if row.dur_chapter_index >= visible {
+                    return Ok(br#"["hidden"]"#.to_vec());
+                }
+            }
             if local != (0, 0) && row.dur_chapter_time < book.dur_chapter_time {
                 return Err("本地记录时间较新，未覆盖".into());
             }
@@ -153,7 +177,21 @@ fn preview_does_not_change_the_chapter_or_sync_timestamp() -> Result<()> {
         "syncTime":0,"durChapterIndex":0,"durChapterPos":0,"durChapterTime":0});
     let remote = serde_json::json!({"name":"test","author":"","durChapterIndex":1,"durChapterPos":8,
         "durChapterTime":100,"durChapterTitle":"second"});
-    let input = serde_json::to_vec(&(book, remote.to_string(), 200))?;
+    let input = serde_json::to_vec(&(&book, remote.to_string(), 200))?;
+    assert_eq!(
+        store.application("previewProgress", &input)?,
+        r#"[["download","second",8],[]]"#
+    );
+    store.db.execute(
+        r#"UPDATE books SET totalChapterNum=2,readConfig='{"readSimulating":true,"dailyChapters":1}'"#,
+        [],
+    )?;
+    let limited = serde_json::to_vec(&(book, remote.to_string(), 200, [2026, 12, 29]))?;
+    assert_eq!(
+        store.application("previewProgress", &limited)?,
+        r#"[["hidden"],[]]"#
+    );
+    assert_eq!(store.remote_progress(&limited, false)?, br#"["hidden"]"#);
     assert_eq!(
         store.application("previewProgress", &input)?,
         r#"[["download","second",8],[]]"#

@@ -2,6 +2,65 @@ use funread_app_core::codec::trim_utf16;
 use funread_app_core::content::{regex_line_end, regex_space};
 use std::collections::HashSet;
 
+// DirectLinkUpload sends a single JSON document. Keep both directions in
+// memory so a server-supplied entry name is never used as a local path.
+pub(super) fn shared_json_archive(bytes: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Cursor, Read, Write};
+
+    const LIMIT: usize = 8 << 20;
+    fn name_ok(name: &str) -> bool {
+        (6..=255).contains(&name.len())
+            && name.to_ascii_lowercase().ends_with(".json")
+            && !name.contains(['/', '\\', ':'])
+            && !name.chars().any(char::is_control)
+    }
+    if bytes.len() > 12 << 20 {
+        return None;
+    }
+    let (name, encoded): (Option<String>, &str) = serde_json::from_slice(bytes).ok()?;
+    let data = STANDARD.decode(encoded).ok()?;
+    if data.is_empty() || data.len() > LIMIT {
+        return None;
+    }
+    let json = if name.is_some() {
+        data
+    } else {
+        let mut zip = zip::ZipArchive::new(Cursor::new(data)).ok()?;
+        if zip.len() != 1 {
+            return None;
+        }
+        let file = zip.by_index(0).ok()?;
+        let size = file.size();
+        if !file.is_file() || !name_ok(&file.name().ok()?) || size == 0 || size > LIMIT as u64 {
+            return None;
+        }
+        let mut json = Vec::new();
+        file.take(size + 1).read_to_end(&mut json).ok()?;
+        if json.len() as u64 != size {
+            return None;
+        }
+        json
+    };
+    if !matches!(json.trim_ascii_start().first()?, b'[' | b'{') {
+        return None;
+    }
+    serde_json::from_slice::<serde::de::IgnoredAny>(&json).ok()?;
+    let Some(name) = name else {
+        return Some(STANDARD.encode(json));
+    };
+    if !name_ok(&name) {
+        return None;
+    }
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file(name, options).ok()?;
+    zip.write_all(&json).ok()?;
+    let result = zip.finish().ok()?.into_inner();
+    (result.len() <= LIMIT).then(|| STANDARD.encode(result))
+}
+
 pub fn route(path: &[u8], host: &[u8]) -> &'static str {
     match (path, host) {
         (b"/bookSource", _) | (b"/importonline", b"booksource") => "bookSource",
@@ -167,6 +226,38 @@ pub fn history_action(value: &[u16], known: bool, remove: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_json_requires_one_bounded_document_without_paths() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::{Cursor, Write};
+
+        let convert = |name: Option<&str>, data: &[u8]| {
+            let input = serde_json::to_vec(&(name, STANDARD.encode(data))).unwrap();
+            shared_json_archive(&input).map(|s| STANDARD.decode(s).unwrap())
+        };
+        let json = r#"[{"name":"小雪"}]"#.as_bytes();
+        let zipped = convert(Some("books.json"), json).unwrap();
+        assert_eq!(convert(None, &zipped).unwrap(), json);
+        assert!(convert(Some("books.json"), b"invalid").is_none());
+        for name in ["../x.json", "C:\\x.json", "x.txt", "x\n.json"] {
+            assert!(convert(Some(name), json).is_none());
+        }
+        let pack = |names: &[&str], body: &[u8]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for &name in names {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(body).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        assert!(convert(None, &pack(&["../x.json"], json)).is_none());
+        assert!(convert(None, &pack(&["x.json", "y.json"], json)).is_none());
+        let mut big = vec![b' '; (8 << 20) + 1];
+        big[..2].copy_from_slice(b"{}");
+        assert!(convert(None, &pack(&["x.json"], &big)).is_none());
+    }
 
     #[test]
     fn editor_routes_match_the_supported_input_formats() {

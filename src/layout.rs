@@ -1,6 +1,11 @@
 use funread_app_core::{page_motion, selection::page_hit};
 
 #[unsafe(no_mangle)]
+pub extern "C" fn funread_reader_target(kind: i32, manga: bool) -> i32 {
+    crate::api::books::reader(kind, manga)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn funread_line_style(
     optimize: bool,
     overflow: bool,

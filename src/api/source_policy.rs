@@ -1,4 +1,4 @@
-use super::{network, rate, search};
+use super::{network, rate, rules, search};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -31,6 +31,35 @@ enum PageKind {
     deny_unknown_fields
 )]
 enum Policy {
+    Selector {
+        rule: String,
+        count: Option<i32>,
+    },
+    RegexRows {
+        rule: String,
+        text: String,
+    },
+    Replace {
+        pattern: String,
+        replacement: String,
+        text: String,
+        first: bool,
+    },
+    BookUrl {
+        pattern: String,
+        url: String,
+    },
+    WordCount {
+        value: String,
+    },
+    ChapterHtml {
+        value: String,
+    },
+    RssResource {
+        url: String,
+        blacklist: Option<String>,
+        whitelist: Option<String>,
+    },
     Address {
         address: IpAddr,
     },
@@ -143,8 +172,161 @@ fn pages(
     Ok(json!({"links":result, "fanOut":fan_out}))
 }
 
+fn regex_rows(rule: &str, mut text: String) -> Result<Value, &'static str> {
+    let start = Instant::now();
+    let too_large = "正则提取内容过长或结果过多";
+    let invalid = "正则表达式无效或过于复杂";
+    if text.len() > 16 << 20 || rule.len() > 65536 {
+        return Err(too_large);
+    }
+    let mut patterns = rule.split("&&").filter(|p| !p.trim().is_empty()).peekable();
+    let mut size = 0usize;
+    let mut count = 0;
+    while let Some(pattern) = patterns.next() {
+        let rule = rules::bounded_regex(pattern).map_err(|_| invalid)?;
+        let last = patterns.peek().is_none();
+        let mut rows = Vec::new();
+        let mut next = String::new();
+        for matched in rule.captures_iter(&text) {
+            let matched = matched.map_err(|_| invalid)?;
+            count += matched.len();
+            if count > 250_000 || start.elapsed().as_secs() >= 3 {
+                return Err(too_large);
+            }
+            if last {
+                let mut row = Vec::with_capacity(matched.len());
+                for group in matched.iter() {
+                    let value = group.map_or("", |m| m.as_str());
+                    size += value.len();
+                    if size > 16 << 20 {
+                        return Err(too_large);
+                    }
+                    row.push(value);
+                }
+                rows.push(row);
+            } else {
+                next.push_str(matched.get(0).ok_or(invalid)?.as_str());
+            }
+        }
+        if last || next.is_empty() {
+            return Ok(json!({"rows":rows}));
+        }
+        text = next;
+    }
+    Err(invalid)
+}
+
 fn plan(policy: Policy) -> Result<Value, &'static str> {
     Ok(match policy {
+        Policy::RegexRows { rule, text } => return regex_rows(&rule, text),
+        Policy::Replace {
+            pattern,
+            replacement,
+            text,
+            first,
+        } => {
+            let value = super::database::Store::source_replace(&text, pattern, replacement, first)
+                .map_err(|_| "书源替换失败，规则或结果超出限制")?;
+            json!({"text":value})
+        }
+        Policy::Selector { rule, count } => {
+            if rule.len() > 8192 || count.is_some_and(|n| !(0..=100_000).contains(&n)) {
+                return Err("选择器或结果过长");
+            }
+            let units = rule.encode_utf16().collect::<Vec<_>>();
+            let spec = rules::selector_specs(&units).map_err(|_| "选择器索引无效")?;
+            let mut result = json!({"end":spec[0]});
+            if let Some(len) = count
+                && spec[1] != 32
+            {
+                if (spec.len() / 3) * len as usize > 8_000_000 {
+                    return Err("选择器区间过多");
+                }
+                result["indexes"] = json!(
+                    rules::selector_indexes(len, &spec[2..], spec[1] == 33)
+                        .map_err(|_| "选择器区间无效")?
+                );
+            }
+            result
+        }
+        Policy::BookUrl { pattern, url } => {
+            if pattern.is_empty() || pattern.len() > 8192 {
+                return Err("详情地址匹配规则为空或过长");
+            }
+            let matched = fancy_regex::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
+                .backtrack_limit(100_000)
+                .delegate_size_limit(2 << 20)
+                .build()
+                .and_then(|rule| rule.is_match(&url))
+                .map_err(|_| "详情地址匹配规则错误或过于复杂")?;
+            json!({"matched":matched})
+        }
+        Policy::WordCount { value } => {
+            json!({"label":super::books::word_count_label(0, Some(&value))})
+        }
+        Policy::ChapterHtml { value } => {
+            use funread_app_core::html;
+            if value.len() > 32 << 20 {
+                return Err("正文过大");
+            }
+            let formatted =
+                html::format_html(&value.encode_utf16().collect::<Vec<_>>(), true, true, |c| {
+                    Some(c.is_numeric())
+                })
+                .ok_or("正文解析失败")?;
+            let decoded = formatted
+                .contains(&38)
+                .then(|| html::unescape_html4(&formatted))
+                .flatten();
+            let body = String::from_utf16_lossy(decoded.as_deref().unwrap_or(&formatted));
+            // Indentation belongs to the rendering layer, including after changing styles.
+            let mut text = String::with_capacity(body.len());
+            for line in body.split_inclusive('\n') {
+                text.push_str(line.strip_prefix("　　").unwrap_or(line));
+            }
+            json!({"text": text})
+        }
+        Policy::RssResource {
+            url,
+            blacklist,
+            whitelist,
+        } => {
+            // ReadRssActivity gives a non-empty blacklist precedence over the whitelist.
+            let mut allowed = true;
+            for (deny, patterns) in [(true, blacklist), (false, whitelist)] {
+                let Some(patterns) = patterns else { continue };
+                if patterns.len() > 65536 || url.len() > 65536 {
+                    return Err("订阅资源规则或地址过长");
+                }
+                let mut rules = patterns
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .peekable();
+                if rules.peek().is_none() {
+                    continue;
+                }
+                allowed = deny;
+                for (index, rule) in rules.enumerate() {
+                    if index >= 128 || rule.len() > 8192 {
+                        return Err("订阅资源规则过多或过长");
+                    }
+                    if url.starts_with(rule)
+                        || fancy_regex::RegexBuilder::new(&format!(r"\A(?:{rule})\z"))
+                            .backtrack_limit(100_000)
+                            .delegate_size_limit(2 << 20)
+                            .build()
+                            .and_then(|regex| regex.is_match(&url))
+                            .unwrap_or(false)
+                    {
+                        allowed = !deny;
+                        break;
+                    }
+                }
+                break;
+            }
+            json!({"allowed":allowed})
+        }
         Policy::Address { address } => json!({"allowed": public(address)}),
         Policy::Session {
             origin,
@@ -205,6 +387,12 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
             {
                 return Err("重定向无效");
             }
+            if matches!(kind, RequestKind::Speech)
+                && method == "POST"
+                && matches!(status, 307..=308)
+            {
+                return Err("拒绝重复提交朗读正文");
+            }
             if origin != target {
                 if authenticated {
                     return Err("登录请求不可跨站跳转");
@@ -219,7 +407,8 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
             json!({"method":if matches!(status,301..=303) {"GET"} else {method.as_str()}})
         }
         Policy::Batch { count, limit } => {
-            json!({"workers":count.min(limit.unwrap_or(4).clamp(1,4))})
+            // AppConfig.threadCount defaults to 16, AppConst.MAX_THREAD limits the pool to 9.
+            json!({"workers":count.min(limit.unwrap_or(16).clamp(1,9))})
         }
         Policy::Search {
             key,
@@ -273,6 +462,86 @@ mod tests {
 
     fn apply(value: Value) -> Value {
         serde_json::from_str(&decide(value.to_string().as_bytes()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn selectors_retain_utf16_prefix_and_check_ranges_before_allocating() {
+        let select = |rule, count| apply(json!({"action":"selector", "rule":rule, "count":count}));
+        assert_eq!(select("a[data-x=12]", 1), json!({"end":12}));
+        assert_eq!(
+            select("text.😀[-1:0:2,2]", 5),
+            json!({"end":7,"indexes":[4,2,0]})
+        );
+        assert_eq!(select("tag.p!0:-1", 4), json!({"end":5,"indexes":[1,2]}));
+        assert!(select("p.0", i32::MAX).get("error").is_some());
+        assert!(select("p[1:2:]", 3).get("error").is_some());
+    }
+
+    #[test]
+    fn source_regex_chains_keep_empty_captures_and_replace_only_the_requested_match() {
+        let rows = apply(
+            json!({"action":"regexRows", "rule":r"<b>.*?</b>&&(\d+)(字)?", "text":"1<b>2字</b>3<b>4</b>"}),
+        );
+        assert_eq!(rows["rows"], json!([["2字", "2", "字"], ["4", "4", ""]]));
+        let replace = |pattern, first| {
+            apply(json!({"action":"replace", "pattern":pattern,
+            "first":first,"replacement":"【$1】","text":"前12中34后"}))
+        };
+        assert_eq!(replace(r"(\d+)", false)["text"], "前【12】中【34】后");
+        assert_eq!(replace(r"(\d+)", true)["text"], "【12】");
+        assert_eq!(replace(r"(没找到)", true)["text"], "");
+        assert_eq!(replace("(", true)["text"], "【$1】");
+        assert_eq!(replace("(", false)["text"], "前12中34后");
+        assert!(regex_rows("(", "x".into()).is_err());
+    }
+
+    #[test]
+    fn chapter_html_formats_blocks_before_decoding_entities_and_preserves_image_tags() {
+        let raw = "<article>甲&amp;乙<!-- hidden --><hr><i>丙</i>&#128512;<img src=\"a\"></article>&lt;图&gt;";
+        let result = apply(json!({"action":"chapterHtml","value":raw}));
+        assert_eq!(result["text"], "甲&乙\n丙😀<img src=\"a\">\n<图>");
+    }
+
+    #[test]
+    fn source_book_patterns_match_the_whole_address() {
+        let check = |pattern| {
+            apply(json!({"action":"bookUrl","url":"https://reader.test/45","pattern":pattern}))
+        };
+        assert_eq!(check(r"https://reader\.test/\d+")["matched"], true);
+        assert_eq!(check(r"\d+")["matched"], false);
+        assert!(check("[").get("error").is_some());
+        assert_eq!(
+            apply(json!({"action":"wordCount","value":"15623"}))["label"],
+            "1.6万字"
+        );
+    }
+
+    #[test]
+    fn rss_resources_accept_prefix_or_full_regex_and_prefer_blacklist() {
+        let allowed = |blacklist: &str, whitelist: &str| {
+            apply(json!({
+                "action":"rssResource","url":"https://feed.invalid/img/12.png",
+                "blacklist":blacklist,"whitelist":whitelist
+            }))["allowed"]
+                .as_bool()
+        };
+        assert_eq!(allowed("", ""), Some(true));
+        assert_eq!(
+            allowed(" https://feed.invalid/img ,", "https://"),
+            Some(false)
+        );
+        assert_eq!(
+            allowed("https://other.invalid", "https://other.invalid"),
+            Some(true)
+        );
+        assert_eq!(allowed("[,.*[/]img/\\d+\\.png", ""), Some(false));
+        assert_eq!(
+            allowed("", r"https://feed\.invalid/img/\d+\.png"),
+            Some(true)
+        );
+        assert_eq!(allowed(" , ", r"\d+\.png"), Some(false));
+        assert_eq!(allowed("", "["), Some(false));
+        assert_eq!(allowed("", &"x,".repeat(129)), None);
     }
 
     #[test]
@@ -366,6 +635,13 @@ mod tests {
         for kind in ["script", "speech"] {
             assert!(redirect(kind, 303, false, "https://two")["error"].is_string());
         }
+        for status in [307, 308] {
+            assert!(redirect("speech", status, false, "https://one")["error"].is_string());
+        }
+        assert_eq!(
+            redirect("speech", 303, false, "https://one")["method"],
+            "GET"
+        );
     }
 
     #[test]
@@ -411,9 +687,15 @@ mod tests {
 
     #[test]
     fn concurrency_is_bounded_and_interval_reservations_are_released() {
-        for (size, workers) in [(0, 0), (3, 3), (500, 4)] {
+        for (size, workers) in [(0, 0), (3, 3), (500, 9)] {
             assert_eq!(
                 apply(json!({"action":"batch","count":size}))["workers"],
+                workers
+            );
+        }
+        for (limit, workers) in [(0, 1), (1, 1), (7, 7), (9, 9), (999, 9)] {
+            assert_eq!(
+                apply(json!({"action":"batch","count":10,"limit":limit}))["workers"],
                 workers
             );
         }

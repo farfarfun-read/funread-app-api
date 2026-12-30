@@ -15,18 +15,35 @@ struct OnlineBook {
     author: String,
     intro: Option<String>,
     cover_url: Option<String>,
+    custom_cover_url: Option<String>,
+    #[serde(default)]
+    reverse_toc: bool,
     kind: Option<String>,
     word_count: Option<String>,
     variable: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Chapter {
     url: String,
     title: String,
+    base_url: Option<String>,
+    variable: Option<String>,
+    tag: Option<String>,
     volume: bool,
     vip: bool,
     pay: bool,
+}
+
+pub(super) fn validate_chapter_variable(data: Option<&str>) -> Result<()> {
+    if let Some(data) = data
+        && (data.len() > 65536
+            || serde_json::from_str::<HashMap<String, String>>(data)?.len() > 128)
+    {
+        return Err("章节变量超出限制".into());
+    }
+    Ok(())
 }
 
 impl Store {
@@ -91,10 +108,13 @@ impl Store {
         Ok(changed)
     }
 
-    pub(super) fn cache_candidates(&self, input: &[u8]) -> Result<usize> {
-        let (origin, revision, name, now, rows): (String, i64, String, i64, Vec<Value>) =
+    pub(super) fn cache_candidates(&self, input: &[u8], action: &str) -> Result<usize> {
+        let (origin, revision, name, now, rows): (String, i64, Option<String>, i64, Vec<Value>) =
             serde_json::from_slice(input)?;
-        if name.trim().is_empty() || now < revision {
+        if (action == "cacheSearch") != name.is_none()
+            || name.as_ref().is_some_and(|s| s.trim().is_empty())
+            || now < revision
+        {
             return Err("无效的换源结果".into());
         }
         let (label, kind, order): (String, i32, i32) = self.db.query_row(
@@ -103,19 +123,33 @@ impl Store {
             (&origin, revision),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        self.db.execute(
-            "DELETE FROM searchBooks WHERE origin=? AND name=? AND time<=?",
-            (&origin, &name, now),
-        )?;
+        if action == "cacheCandidates" {
+            self.db.execute(
+                "DELETE FROM searchBooks WHERE origin=? AND name=? AND time<=?",
+                (&origin, &name, now),
+            )?;
+        }
         // Persist only display fields. Source sessions and book variables belong to their owners.
         let mut insert = self.db.prepare_cached(
             "INSERT INTO searchBooks(bookUrl,origin,originName,type,name,author,tocUrl,time,originOrder,
              intro,coverUrl,kind,wordCount,latestChapterTitle,chapterWordCountText,chapterWordCount,respondTime)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(bookUrl) DO NOTHING",
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(bookUrl) DO UPDATE
+             SET time=excluded.time,coverUrl=coalesce(nullif(excluded.coverUrl,''),coverUrl),
+                 tocUrl=CASE WHEN ?18='cacheSearch' AND excluded.tocUrl<>'' THEN excluded.tocUrl ELSE tocUrl END,
+                 intro=CASE WHEN ?18='cacheSearch' THEN coalesce(nullif(excluded.intro,''),intro) ELSE intro END,
+                 kind=CASE WHEN ?18='cacheSearch' THEN coalesce(nullif(excluded.kind,''),kind) ELSE kind END,
+                 wordCount=CASE WHEN ?18='cacheSearch' THEN coalesce(nullif(excluded.wordCount,''),wordCount) ELSE wordCount END,
+                 latestChapterTitle=CASE WHEN ?18='cacheSearch' THEN coalesce(nullif(excluded.latestChapterTitle,''),latestChapterTitle) ELSE latestChapterTitle END
+             WHERE ?18<>'cacheCandidates' AND origin=excluded.origin AND name=excluded.name
+             AND author=excluded.author AND time<=excluded.time",
         )?;
         let mut count = 0;
         for row in rows {
-            if row["origin"] != origin || row["name"] != name {
+            let title = row["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("缺少书名")?;
+            if row["origin"] != origin || name.as_ref().is_some_and(|s| s != title) {
                 return Err("书源或书名不匹配".into());
             }
             let url = row["bookUrl"]
@@ -127,7 +161,7 @@ impl Store {
                 origin,
                 label,
                 kind,
-                name,
+                title,
                 row["author"].as_str().unwrap_or_default(),
                 row["tocUrl"].as_str().unwrap_or_default(),
                 now,
@@ -140,6 +174,7 @@ impl Store {
                 row["chapterWordCountText"].as_str(),
                 row["chapterWordCount"].as_i64().unwrap_or(-1),
                 row["respondTime"].as_i64().unwrap_or(-1),
+                action,
             ])?;
         }
         Ok(count)
@@ -173,6 +208,7 @@ impl Store {
         if action == "previewOnline" && !previous.is_null() {
             return Err("试读不能覆盖已有书籍".into());
         }
+        let mut words = HashMap::<String, String>::new();
         if action == "switchOnline" {
             #[derive(Deserialize)]
             struct Previous(
@@ -183,16 +219,18 @@ impl Store {
                 i64,
                 #[serde(default)] bool,
                 #[serde(default)] bool,
+                #[serde(default)] Option<String>,
             );
-            let Previous(old, origin, name, author, time, discard_edits, change_type) =
+            let Previous(old, origin, name, author, time, discard_edits, change_type, variable) =
                 serde_json::from_value(previous)?;
             if old == *url || name != book.name {
                 return Err("请选择同名的其他版本".into());
             }
             let (index, title, total, original): (i32, Option<String>, i32, i32) = self.db.query_row(
                 "SELECT durChapterIndex,durChapterTitle,totalChapterNum,type FROM books
-                 WHERE bookUrl=? AND origin=? AND name=? AND author=? AND lastCheckTime=? AND (type & 256)=0",
-                params![old, origin, name, author, time], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                 WHERE bookUrl=? AND origin=? AND name=? AND author=? AND lastCheckTime=? AND (type & 256)=0
+                 AND (?6 IS NULL OR coalesce(variable,'')=?6)",
+                params![old, origin, name, author, time, variable], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?.ok_or("原书已变更，请重新打开")?;
             if original & books::MEDIA_AND_LOCAL != kind && !change_type {
                 return Err("书籍类型不一样，请确认换源".into());
@@ -209,7 +247,8 @@ impl Store {
             if !discard_edits && self.has_chapter_edits(&old)? {
                 return Err("本书已有本地修改，请确认后再换源".into());
             }
-            if self.reversed_toc(&old)? {
+            // A source may already have reversed its preview. Keep the saved book's reading order.
+            if self.reversed_toc(&old)? != book.reverse_toc {
                 entries.reverse();
             }
             let titles: Vec<_> = entries.iter().map(|c| c.title.as_str()).collect();
@@ -248,7 +287,7 @@ impl Store {
                 variable=CASE WHEN origin=? THEN variable ELSE NULL END WHERE bookUrl=?",
                 params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind | (original & books::TEMPORARY),book.author,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,book.kind,book.word_count,book.origin,old])?;
         } else if let Some(old) = previous.as_i64() {
-            if self.reversed_toc(url)? {
+            if self.reversed_toc(url)? != book.reverse_toc {
                 entries.reverse();
             }
             if action == "autoRefresh"
@@ -265,6 +304,24 @@ impl Store {
                 params![url, book.origin, old, kind],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, usize>(1)?)))
                 .optional()?.ok_or("书籍已变更，请重新打开")?;
+            let mut edited = self
+                .db
+                .prepare_cached(
+                    "SELECT url,title FROM chapters c WHERE bookUrl=?1 AND EXISTS (
+                 SELECT 1 FROM caches WHERE key IN ('edit:'||?2||c.url, 'rename:'||?2||c.url))",
+                )?
+                .query_map((url, super::offline::prefix(url)), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            for entry in &mut entries {
+                if let Some(title) = edited.remove(&entry.url) {
+                    entry.title = title;
+                }
+            }
+            if !edited.is_empty() {
+                return Err("新目录缺少已编辑章节，已保留原目录".into());
+            }
             let by_url: HashMap<_, _> = entries
                 .iter()
                 .enumerate()
@@ -298,6 +355,13 @@ impl Store {
                 latestChapterTitle=?3,lastCheckCount=max(0,?4-totalChapterNum),totalChapterNum=?4,durChapterIndex=?5,
                 durChapterTitle=?6,tocUrl=?7 WHERE bookUrl=?1",
                 params![url,now,entries.last().map(|r| &r.title),entries.len(),position, entries[position].title,book.toc_url])?;
+            words = self
+                .db
+                .prepare_cached(
+                    "SELECT url,wordCount FROM chapters WHERE bookUrl=? AND wordCount IS NOT NULL",
+                )?
+                .query_map([url], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [url])?;
         } else {
@@ -323,31 +387,71 @@ impl Store {
                 return Err("无效的书籍变量".into());
             }
             self.db.execute("INSERT INTO books(bookUrl,tocUrl,origin,originName,name,author,intro,coverUrl,type,totalChapterNum,
-                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17)",
+                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable,customCoverUrl,readConfig)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19)",
                 params![url,book.toc_url,book.origin,origin_name,book.name,book.author,book.intro,book.cover_url,kind,entries.len(),
-                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count,book.variable])?;
+                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count,
+                    book.variable,book.custom_cover_url,book.reverse_toc.then_some(r#"{"reverseToc":true}"#)])?;
         }
         let mut insert = self.db.prepare_cached(
-            "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay) VALUES(?,?,?,?,?,?,?,?)")?;
+            "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,tag,wordCount,variable) VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
         for (index, entry) in entries.iter().enumerate() {
             if entry.title.trim().is_empty() || entry.url.trim().is_empty() {
                 return Err("目录中有空标题或地址".into());
             }
+            validate_chapter_variable(entry.variable.as_deref())?;
             insert.execute(params![
                 url,
                 index,
                 entry.url,
                 entry.title,
                 entry.volume,
-                book.toc_url,
+                entry.base_url.as_ref().unwrap_or(&book.toc_url),
                 entry.vip,
-                entry.pay
+                entry.pay,
+                entry.tag,
+                words.get(&entry.url),
+                entry.variable
             ])?;
         }
         self.cleanup_media(url)?;
         Ok(entries.len())
     }
+}
+
+#[test]
+fn renamed_online_title_survives_both_refreshes_until_restored() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let add = json!([false,false,7,[{"bookSourceUrl":"s","bookSourceName":"源"}]]);
+    db.application("importSources", &serde_json::to_vec(&add)?)?;
+    let book = json!({"bookUrl":"url","tocUrl":"toc","origin":"s","name":"n","author":"a"});
+    let row = |key: &str| json!({"title":key,"url":key,"vip":false,"volume":false,"pay":false});
+    let create = json!([book, [row("a"), row("b")], 7, null, 8]);
+    db.application("onlineBook", &serde_json::to_vec(&create)?)?;
+    db.application("editChapter", br#"["url",1,"b",null,null,["b","manual"]]"#)?;
+    assert!(db.has_chapter_edits("url")?);
+    let missing = json!([book, [row("a"), row("c")], 7, 8, 9]);
+    assert!(
+        db.application("onlineBook", &serde_json::to_vec(&missing)?)
+            .is_err()
+    );
+    db.application("addBookmark", br#"["url",1,"b",3,"quote","note",9]"#)?;
+    let update = json!([book, [row("c"), row("a"), row("b")], 7, 8, 9]);
+    db.application("onlineBook", &serde_json::to_vec(&update)?)?;
+    let page = json!(["url", 2, "b", "s", 7, "fresh", [[], []], true,
+        {"previousTitle":"manual","title":"source","variable":"{\"ref\":\"value\"}"}]);
+    db.application("cacheText", &serde_json::to_vec(&page)?)?;
+    assert!(db.db.prepare(
+        "SELECT 1 FROM chapters c JOIN books b ON c.bookUrl=b.bookUrl
+         JOIN bookmarks m ON c.[index]=m.chapterIndex
+         WHERE c.url='b' AND c.title='manual' AND b.latestChapterTitle=c.title
+         AND m.chapterName=c.title AND m.chapterPos=3 AND c.[index]=2 AND json_extract(c.variable,'$.ref')='value'",
+    )?.exists([])?);
+    assert_eq!(db.cached_text("url", 2, "b")?.as_deref(), Some("fresh"));
+    db.application("editChapter", br#"["url",2,"b",null,null,["manual","b"]]"#)?;
+    assert!(!db.has_chapter_edits("url")?);
+    Ok(())
 }
 
 #[test]
@@ -360,6 +464,7 @@ fn reversed_online_refresh_remaps_progress_and_bookmarks_by_url() -> Result<()> 
     let row = |key: &str| json!({"title":key,"url":key,"vip":false,"volume":false,"pay":false});
     let create = json!([book, [row("a"), row("b")], 7, null, 8]);
     db.application("onlineBook", &serde_json::to_vec(&create)?)?;
+    db.application("cacheText", br#"["url",0,"a","s",7,"cached",[[],[]],true]"#)?;
     db.application("addBookmark", br#"["url",1,"b",13,"text","note",50]"#)?;
     let reverse = br#"{"book":["url","s","n","a"],"revision":8,"anchor":[1,"b"],"reversed":true}"#;
     db.application("reverseToc", reverse)?;
@@ -376,6 +481,11 @@ fn reversed_online_refresh_remaps_progress_and_bookmarks_by_url() -> Result<()> 
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     assert_eq!(state, (2, 1, 13, "a".to_owned()));
+    assert!(
+        db.db
+            .prepare("SELECT 1 FROM chapters WHERE [index]=2 AND wordCount='6字'")?
+            .exists([])?
+    );
     Ok(())
 }
 
@@ -518,9 +628,110 @@ fn change_source_cache_checks_origin_revision_and_omits_private_fields() -> Resu
     }
     let matches = db.application("candidates", r#"["书"]"#.as_bytes())?;
     assert!(matches.contains("甲") && !matches.contains("private"));
+    let mut other = row.clone();
+    other["author"] = "乙".into();
+    other["bookUrl"] = "b".into();
+    other["chapterWordCountText"] = "章长".into();
+    db.application("cacheCandidates", &save(7, json!([row, other]))?)?;
+    other["coverUrl"] = "新封面".into();
+    other["chapterWordCountText"] = Value::Null;
+    db.application("cacheCover", &save(7, json!([other]))?)?;
+    let matches = db.application("candidates", r#"["书"]"#.as_bytes())?;
+    for text in ["甲", "乙", "章长", "新封面"] {
+        assert!(matches.contains(text));
+    }
     db.application("cacheCandidates", &save(7, json!([]))?)?;
     let matches = db.application("candidates", r#"["书"]"#.as_bytes())?;
     assert!(!matches.contains("甲"));
+    Ok(())
+}
+
+#[test]
+fn search_pages_preserve_other_matches_and_reject_stale_updates() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let source = json!({"bookSourceUrl":"s","bookSourceName":"测试"});
+    db.application(
+        "importSources",
+        &serde_json::to_vec(&json!([false, false, 7, [source]]))?,
+    )?;
+    let page = |time, rows: Value| serde_json::to_vec(&json!(["s", 7, null, time, rows]));
+    let mut a = json!({"name":"甲","author":"一","bookUrl":"a","origin":"s",
+        "intro":"初版","tocUrl":"目录","chapterWordCount":123,"variable":"private"});
+    let b = json!({"name":"甲","author":"二","bookUrl":"b","origin":"s"});
+    let c = json!({"name":"乙","author":"三","bookUrl":"c","origin":"s"});
+    db.application("cacheSearch", &page(8, json!([a, b]))?)?;
+    a["intro"] = "更新".into();
+    a["tocUrl"] = "".into();
+    a["chapterWordCount"] = Value::Null;
+    db.application("cacheSearch", &page(10, json!([a, c]))?)?;
+    a["intro"] = "迟到".into();
+    db.application("cacheSearch", &page(9, json!([a]))?)?;
+    a["author"] = "冒名".into();
+    db.application("cacheSearch", &page(11, json!([a]))?)?;
+    let read = |name: &str| serde_json::to_vec(&json!([name]));
+    let matches = db.application("candidates", &read("甲")?)?;
+    for text in ["更新", "一", "二", "目录", "123"] {
+        assert!(matches.contains(text), "{matches}");
+    }
+    for text in ["初版", "迟到", "冒名"] {
+        assert!(!matches.contains(text));
+    }
+    assert!(db.application("candidates", &read("乙")?)?.contains("三"));
+    assert!(
+        !db.db
+            .prepare("SELECT 1 FROM searchBooks WHERE variable IS NOT NULL")?
+            .exists([])?
+    );
+    a["origin"] = "foreign".into();
+    let mut next = c.clone();
+    next["intro"] = "部分".into();
+    assert!(
+        db.application("cacheSearch", &page(12, json!([next, a]))?)
+            .is_err()
+    );
+    assert!(!db.application("candidates", &read("乙")?)?.contains("部分"));
+    db.db
+        .execute("UPDATE book_sources SET lastUpdateTime=12", [])?;
+    assert!(
+        db.application("cacheSearch", &page(13, json!([b]))?)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn choosing_a_cover_only_updates_the_matching_book_and_revision() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let add = json!([false,false,7,[{"bookSourceUrl":"s","bookSourceName":"源"}]]);
+    db.application("importSources", &serde_json::to_vec(&add)?)?;
+    let book = json!({"bookUrl":"a","tocUrl":"list","origin":"s","name":"书","author":"甲",
+        "coverUrl":"原图","customCoverUrl":"试读封面","variable":"{}","intro":"原简介"});
+    let chapter = json!({"title":"第一章","url":"c","vip":false,"volume":false,"pay":false});
+    let create = json!([book, [chapter], 7, null, 8]);
+    db.application("previewOnline", &serde_json::to_vec(&create)?)?;
+    let save = json!(["a", "s", "书", "甲", 8, true]);
+    db.application("finishPreview", &serde_json::to_vec(&save)?)?;
+    db.db.execute("UPDATE books SET durChapterPos=123", [])?;
+    let input = serde_json::to_vec(&json!([
+        "a",
+        "s",
+        "书",
+        "甲",
+        "试读封面",
+        "use_default_cover"
+    ]))?;
+    db.application("saveBookCover", &input)?;
+    assert!(db.application("saveBookCover", &input).is_err());
+    assert!(
+        db.db
+            .prepare(
+                "SELECT 1 FROM books WHERE coverUrl='原图' AND customCoverUrl='use_default_cover'
+         AND durChapterPos=123 AND variable='{}' AND intro='原简介' AND customIntro IS NULL"
+            )?
+            .exists([])?
+    );
     Ok(())
 }
 
@@ -551,6 +762,21 @@ fn book_variable_is_scoped_to_a_book_and_preserves_other_keys() -> Result<()> {
     assert_eq!(updated, json!({"custom":"二","other":"保留"}));
     book["bookUrl"] = "b".into();
     book["origin"] = "http://two".into();
+    let stale = json!([
+        book,
+        [chapter],
+        7,
+        ["a", "http://one", "书", "甲", 8, false, false, old],
+        9
+    ]);
+    assert!(
+        db.application("switchOnline", &serde_json::to_vec(&stale)?)
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&read(&db)?.unwrap())?,
+        updated
+    );
     let switch = json!([book, [chapter], 7, ["a", "http://one", "书", "甲", 8], 9]);
     db.application("switchOnline", &serde_json::to_vec(&switch)?)?;
     assert_eq!(read(&db)?, None);

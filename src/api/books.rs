@@ -42,6 +42,18 @@ pub fn word_count(words: i32, raw: Option<&[u8]>) -> WordCount {
     }
 }
 
+pub fn word_count_label(words: i32, raw: Option<&str>) -> String {
+    match word_count(words, raw.map(str::as_bytes)) {
+        WordCount::Original => raw.unwrap_or_default().to_owned(),
+        WordCount::Overflow => String::new(),
+        WordCount::Label(label) => label,
+        WordCount::Scaled(value, unit) => {
+            let label = format!("{:.1}", (value * 10.0).round_ties_even() / 10.0);
+            format!("{}{unit}", label.trim_end_matches(".0"))
+        }
+    }
+}
+
 // Skipped entries still advance the progress counter but consume no delay.
 pub fn batch_source_delay(local: bool, same_source: bool, seconds: i32) -> i64 {
     if local || same_source {
@@ -204,6 +216,22 @@ pub fn reader_exit(shelved: bool, ask: bool, event: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_counts_use_the_same_threshold_for_local_and_online_books() {
+        for (words, label) in [
+            (0, ""),
+            (10_000, "10000字"),
+            (10_001, "1万字"),
+            (11_610, "1.2万字"),
+            (16_777_499, "1677.8万字"),
+        ] {
+            assert_eq!(word_count_label(words, None), label);
+            assert_eq!(word_count_label(0, Some(&words.to_string())), label);
+        }
+        assert_eq!(word_count_label(0, Some("约 1 万字")), "约 1 万字");
+        assert_eq!(word_count_label(0, Some("2147483648")), "");
+    }
 
     #[test]
     fn word_counts_validate_the_whole_ascii_number_before_overflow() {

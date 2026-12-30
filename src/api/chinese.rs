@@ -3,6 +3,10 @@ use std::sync::{Arc, Mutex};
 
 static DICTIONARIES: [Mutex<Option<Arc<Dictionary>>>; 2] = [const { Mutex::new(None) }; 2];
 
+pub(crate) fn dictionary(traditional: bool) -> Option<Arc<Dictionary>> {
+    DICTIONARIES[usize::from(traditional)].lock().ok()?.clone()
+}
+
 pub(super) fn render(bytes: &[u8]) -> Option<String> {
     let (text, mode, indent, data): (String, u8, usize, Option<String>) =
         serde_json::from_slice(bytes).ok()?;

@@ -60,16 +60,23 @@ impl Store {
             };
             let rows: Vec<Value> = serde_json::from_str(&plain).map_err(|_| invalid)?;
             for row in rows {
+                if !row["type"].is_null() && row["type"] != "WEBDAV" {
+                    continue;
+                }
                 let Some(raw) = row["config"].as_str() else {
                     continue;
                 };
                 let config: Value = serde_json::from_str(raw).map_err(|_| invalid)?;
-                accounts.push(serde_json::json!([
-                    row["name"],
-                    config["url"],
-                    config["username"],
-                    config["password"]
-                ]));
+                let mut entry = vec![
+                    row["name"].clone(),
+                    config["url"].clone(),
+                    config["username"].clone(),
+                    config["password"].clone(),
+                ];
+                if let Some(id) = row["id"].as_i64().filter(|id| *id > 0) {
+                    entry.push(Value::from(id));
+                }
+                accounts.push(Value::Array(entry));
             }
         }
         if names.contains("config.xml") {
@@ -97,6 +104,38 @@ impl Store {
         }
         Ok(serde_json::to_string(&(accounts, Vec::<String>::new()))?)
     }
+}
+
+#[test]
+fn migrated_servers_preserve_android_long_ids_and_drop_unknown_protocols() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("upload");
+    std::fs::create_dir(&folder)?;
+    let file = folder.join("backup.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&file)?);
+    zip.start_file("servers.json", zip::write::SimpleFileOptions::default())?;
+    let config =
+        serde_json::json!({"url":"https://a.test", "username":"reader", "password":"demo"})
+            .to_string();
+    let id = 4611686018427387906_i64;
+    serde_json::to_writer(
+        &mut zip,
+        &serde_json::json!([
+            {"id":id, "name":"书库", "type":"WEBDAV", "config": config},
+            {"id":10, "name":"错误类型", "type":"OTHER", "config": config}
+        ]),
+    )?;
+    zip.finish()?;
+    let rows: Value = serde_json::from_str(&Store::backup_accounts(
+        temp.path().into(),
+        file.to_str().unwrap(),
+        "",
+    )?)?;
+    assert_eq!(
+        rows[0],
+        serde_json::json!([["书库", "https://a.test", "reader", "demo", id]])
+    );
+    Ok(())
 }
 
 #[test]

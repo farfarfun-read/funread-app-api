@@ -1,6 +1,11 @@
 use crate::api::manga::*;
 
 #[unsafe(no_mangle)]
+pub extern "C" fn funread_manga_toggle(flags: i32, option: i32) -> i32 {
+    toggle(flags, option)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn funread_photo_rotation(degrees: f32) -> f32 {
     photo_rotation(degrees)
 }

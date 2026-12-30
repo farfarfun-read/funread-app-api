@@ -32,6 +32,7 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
         let value = match node.tag_name().name() {
             "boolean" => Value::from(raw.parse::<bool>()?),
             "int" => Value::from(raw.parse::<i32>()?),
+            "long" if name == "remoteServerId" => Value::from(raw.parse::<i64>()?),
             "string"
                 if matches!(
                     name,
@@ -45,7 +46,10 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
                         | "prevKeyCodes"
                         | "nextKeyCodes"
                         | "appTtsEngine"
+                        | "mangaColorFilter"
+                        | "mangaFooterConfig"
                         | "exportCharset"
+                        | "bookImportFileName"
                         | "bookExportFileName"
                         | "episodeExportFileName"
                         | "searchGroup"
@@ -65,17 +69,27 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
 fn android_source_and_export_preferences() -> Result<()> {
     let xml = r#"<map>
         <string name="searchGroup">仙侠</string>
+        <long name="remoteServerId" value="4611686018427387906"/>
+        <long name="private" value="42"/>
+        <boolean name="autoCheckNewBackup" value="false"/>
         <string name="searchScope">仙侠,历史</string>
         <boolean name="changeSourceLoadToc" value="true"/>
         <int name="system_typefaces" value="2"/>
         <string name="episodeExportFileName">书名-分卷</string>
+        <string name="bookImportFileName">name=src; author=''</string>
+        <int name="localBookImportSort" value="2" />
+        <string name="mangaColorFilter">{"b":123}</string>
+        <string name="mangaFooterConfig">{"hideFooter":true}</string>
         <string name="fontFolder">content://private</string>
     </map>"#;
     assert_eq!(
         preferences(xml.as_bytes())?,
         serde_json::json!({
             "searchGroup":"仙侠", "searchScope":"仙侠,历史",
-            "changeSourceLoadToc":true, "system_typefaces":2, "episodeExportFileName":"书名-分卷"
+            "remoteServerId":4611686018427387906_i64, "autoCheckNewBackup":false,
+            "mangaColorFilter":r#"{"b":123}"#, "mangaFooterConfig":r#"{"hideFooter":true}"#,
+            "changeSourceLoadToc":true, "system_typefaces":2, "episodeExportFileName":"书名-分卷",
+            "bookImportFileName":"name=src; author=''", "localBookImportSort":2
         })
     );
     Ok(())
@@ -136,7 +150,11 @@ pub(super) fn prepare(
                     return Err(format!("备份记录格式无效 {file}").into());
                 }
                 if table == "books"
-                    && (record["origin"].is_null() || record["origin"] == "loc_book")
+                    && (record["origin"].is_null()
+                        || record["origin"] == "loc_book"
+                        || record["origin"]
+                            .as_str()
+                            .is_some_and(|value| value.starts_with("webDav::")))
                 {
                     if skip("local") {
                         continue;
@@ -165,12 +183,18 @@ pub(super) fn prepare(
         serde_json::json!({})
     };
     if !skip("settings") {
-        for key in ["readConfig", "shareReadConfig", "themeConfig"] {
+        for key in super::ANDROID_CONFIGS {
             let file = format!("{key}.json");
             if names.contains(&file) {
                 let bytes = read(&file)?;
                 if bytes.len() <= 1024 * 1024 {
-                    settings[key] = serde_json::from_slice(&bytes)?;
+                    // A damaged optional upload rule must not block recovery
+                    // of books. Flutter reports the skipped rule on restore.
+                    settings[key] = match serde_json::from_slice(&bytes) {
+                        Ok(value) => value,
+                        Err(_) if key == "directLinkUploadRule" => Value::Null,
+                        Err(error) => return Err(error.into()),
+                    };
                 }
             }
         }
@@ -181,7 +205,33 @@ pub(super) fn prepare(
         android_pending: Some(pending),
         local: Default::default(),
         edits: Default::default(),
+        renames: Default::default(),
     })
+}
+
+#[test]
+fn remote_backup_never_uses_the_archived_address_or_file_as_a_live_source() -> Result<()> {
+    let names = HashSet::from(["bookshelf.json".to_string()]);
+    let archive = serde_json::to_vec(&serde_json::json!([{
+        "origin": "webDav::https://user:pass@host.invalid/books/a.txt",
+        "bookUrl": "content://other/private", "originName": "a.txt", "tocUrl": "sensitive",
+        "name": "河", "durChapterPos": 14
+    }]))?;
+    let snapshot = prepare(&names, |_| Ok(archive.clone()), &[])?;
+    assert_eq!(snapshot.android_pending, Some(1));
+    let books = &snapshot.data["books"];
+    let field = |key| super::index(&books[0], key).map(|index| books[1][index].clone());
+    assert_eq!(field("origin")?, "loc_book");
+    assert_eq!(field("originName")?, "a.txt");
+    assert_eq!(field("durChapterPos")?, 14);
+    let text = serde_json::to_string(&books)?;
+    for value in ["content://", "sensitive", "host.invalid", "pass"] {
+        assert!(!text.contains(value));
+    }
+    let skipped = prepare(&names, |_| Ok(archive.clone()), &["local".into()])?;
+    assert_eq!(skipped.android_pending, Some(0));
+    assert_eq!(skipped.data["books"].len(), 1);
+    Ok(())
 }
 
 pub(super) fn export(table: &'static str, bytes: &[u8]) -> Result<(&'static str, Vec<u8>)> {
@@ -189,8 +239,11 @@ pub(super) fn export(table: &'static str, bytes: &[u8]) -> Result<(&'static str,
     let columns = &rows[0];
     let mut records = Vec::new();
     for row in rows.iter().skip(1) {
-        if table == "books" && row[super::index(columns, "origin")?] == "loc_book" {
-            continue;
+        if table == "books" {
+            let origin = &row[super::index(columns, "origin")?];
+            if origin == "loc_book" || origin.as_str().is_some_and(|v| v.starts_with("webDav::")) {
+                continue;
+            }
         }
         let mut record = serde_json::Map::new();
         for (column, value) in columns.iter().zip(row) {

@@ -43,6 +43,7 @@ impl Store {
             "recent" => "SearchKeyword.flowByTime",
             "searchHistory" => "SearchKeyword.flowSearch",
             "bookSources" => "BookSource.all",
+            "usedBookSources" => "Book.getAllUseBookSource",
             "bookSource" => "BookSource.getBookSource",
             "enabledSources" => "BookSource.allEnabledPart",
             "rssSources" => "RssSource.all",
@@ -60,6 +61,7 @@ impl Store {
             match action {
                 "text" | "audio" | "manga" | "cache" => self.reader(action, input)?,
                 "details" => self.find_details(input)?,
+                "historyArticle" => self.history_article(input)?,
                 "audioChapter" => self.audio_chapter(input)?,
                 "fileOwner" => self.file_owner(input)?,
                 "pendingProgress" => self.pending_progress(input)?,
@@ -132,6 +134,15 @@ impl Store {
                         .ok_or("Unknown settings page")?
                         .into_bytes()
                 }
+                "shrinkDatabase" => {
+                    serde_json::from_slice::<[(); 0]>(input)?;
+                    // SQLite's VACUUM manages its own transaction.
+                    if self.in_transaction() || !self.db.is_autocommit() {
+                        return Err("书库正在写入，请稍后重试".into());
+                    }
+                    self.db.execute("VACUUM", [])?;
+                    b"null".to_vec()
+                }
                 _ => {
                     self.begin()?;
                     let result = self.change(action, input);
@@ -162,24 +173,10 @@ impl Store {
     fn change(&self, action: &str, input: &[u8]) -> Result<Vec<u8>> {
         let queries = &self.catalog.queries;
         let count = match action {
-            "reindexText" | "changeCharset" => {
-                self.reindex_text(input, action == "changeCharset")?
+            "reindexText" | "changeCharset" | "splitLongChapter" => {
+                self.reindex_text(input, action)?
             }
             "reverseToc" => self.reverse_toc(input)?,
-            "splitLongChapter" => {
-                let (url, key, split): (String, String, bool) = serde_json::from_slice(input)?;
-                let rule: String = self.db.query_row(
-                    "UPDATE books SET readConfig=json_patch(coalesce(readConfig,'{}'),
-                     json_object('splitLongChapter',json(?))) WHERE bookUrl=? AND origin='loc_book'
-                     RETURNING coalesce(tocUrl,'')",
-                    params![split.to_string(), url],
-                    |r| r.get(0),
-                )?;
-                if rule.is_empty() {
-                    return Err("请先选择 TXT 目录规则".into());
-                }
-                self.reindex_text(&serde_json::to_vec(&(url, key, rule))?, false)?
-            }
             "editChapter" => self.edit_chapter(input)?,
             "keepTitle" => self.set_keep_title(input)?,
             "bookSimulation" => self.book_simulation(input)?,
@@ -232,7 +229,21 @@ impl Store {
                 count
             }
             "syncProgress" => return self.remote_progress(input, false),
-            "cacheText" | "cacheMedia" | "refreshAfter" | "refreshAll" => {
+            "clearExpired" => {
+                let (now, search): (i64, bool) = serde_json::from_slice(input)?;
+                if now < 0 {
+                    return Err("无效的清理时间".into());
+                }
+                let mut count = self.db.execute(&queries["Cache.clearDeadline"], [now])?;
+                if search {
+                    count += self
+                        .db
+                        .execute(&queries["SearchBook.clearExpired"], [now - 86_400_000])?;
+                }
+                count
+            }
+            "mediaChapter" => self.media_chapter(input)?,
+            "cacheText" | "prefetchText" | "cacheMedia" | "refreshAfter" | "refreshAll" => {
                 self.store_chapter(action, input)?
             }
             "saveDownloadRange" => {
@@ -247,11 +258,53 @@ impl Store {
                 if count != 1 {
                     return Err("下载目录已变更".into());
                 }
+                // Already-prefetched chapters are skipped by the downloader. Pin the
+                // requested interval here before the first network request.
+                self.db.execute(
+                    "DELETE FROM caches WHERE key IN (
+                     SELECT 'prefetch:' || ?1 || url FROM chapters WHERE bookUrl=?2 AND [index] BETWEEN
+                      (SELECT [index] FROM chapters WHERE bookUrl=?2 AND url=?3) AND
+                      (SELECT [index] FROM chapters WHERE bookUrl=?2 AND url=?4))",
+                    params![super::offline::prefix(&url), url, first, last],
+                )?;
                 count
+            }
+            "clearPrefetch" => {
+                serde_json::from_slice::<[(); 0]>(input)?;
+                // Only remove entries explicitly marked speculative. Legacy caches,
+                // manual downloads, edits and media have no such marker.
+                self.db.execute(
+                    "WITH marked AS (SELECT key,substr(key,10) AS text_key FROM caches
+                        WHERE key GLOB 'prefetch:text:[0-9]*:*' AND value='1')
+                     DELETE FROM caches WHERE key IN (
+                        SELECT key FROM marked UNION ALL SELECT text_key FROM marked
+                        UNION ALL SELECT 'img:' || text_key FROM marked)",
+                    [],
+                )?
             }
             "clearText" => {
                 let (url,): (String,) = serde_json::from_slice(input)?;
                 self.clear_text(&url)?
+            }
+            "clearSelectedCache" => {
+                let books: Vec<[String; 4]> = serde_json::from_slice(input)?;
+                let mut check = self.db.prepare_cached(
+                    "SELECT type FROM books WHERE bookUrl=? AND origin=? AND name=? AND author=?",
+                )?;
+                let mut removed = 0;
+                for [url, origin, name, author] in books {
+                    let kind: i32 = check
+                        .query_row(params![url, origin, name, author], |row| row.get(0))
+                        .optional()?
+                        .ok_or("书籍已变更，请重新选择")?;
+                    if kind & crate::api::books::TEMPORARY != 0 {
+                        return Err("试读书籍不能批量清理".into());
+                    }
+                    if !crate::api::books::is_local(kind, &origin) {
+                        removed += self.clear_text(&url)?;
+                    }
+                }
+                removed
             }
             "seedToc" => {
                 if self
@@ -270,7 +323,9 @@ impl Store {
                 }
             }
             "importSources" => self.import_sources(input)?,
-            "cacheCandidates" => self.cache_candidates(input)?,
+            "cacheCandidates" | "cacheCover" | "cacheSearch" => {
+                self.cache_candidates(input, action)?
+            }
             "onlineBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
                 self.online_book(action, input)?
             }
@@ -577,8 +632,15 @@ impl Store {
                 struct Feed<'a> {
                     origin: &'a str,
                     revision: i64,
+                    #[serde(rename = "sourceVariable")]
+                    variable: Option<String>,
                 }
                 let feed: Feed = serde_json::from_slice(input)?;
+                if let Some(variable) = feed.variable
+                    && self.source_variable(feed.origin)? != variable
+                {
+                    return Err("订阅源变量已变更，请重新打开".into());
+                }
                 let exists: bool = self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM rssSources WHERE sourceUrl=? AND lastUpdateTime=? AND enabled=1)",
                     (feed.origin, feed.revision), |row|row.get(0))?;
@@ -586,6 +648,25 @@ impl Store {
                     return Err("订阅源已变更，请重新打开".into());
                 }
                 return self.save_articles(input);
+            }
+            "saveBookCover" => {
+                let (url, origin, name, author, old, cover): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    String,
+                ) = serde_json::from_slice(input)?;
+                let count = self.db.execute(
+                    "UPDATE books SET customCoverUrl=?6 WHERE bookUrl=?1 AND origin=?2
+                     AND name=?3 AND author=?4 AND customCoverUrl IS ?5 AND trim(?6)!=''",
+                    params![url, origin, name, author, old, cover],
+                )?;
+                if count != 1 {
+                    return Err("书籍或封面已变更，请重新打开".into());
+                }
+                count
             }
             "saveBookVariable" => {
                 let (url, origin, name, author, old, value): (
@@ -646,23 +727,46 @@ impl Store {
                 }
             }
             "articleContent" => {
-                let (origin, link, revision, content): (String, String, i64, String) =
+                #[derive(serde::Deserialize)]
+                struct Body(
+                    String,
+                    String,
+                    i64,
+                    String,
+                    #[serde(default)] Option<String>,
+                    #[serde(default)] Option<String>,
+                );
+                let Body(origin, link, revision, content, variable, expected) =
                     serde_json::from_slice(input)?;
-                let count=self.db.execute("UPDATE rssArticles SET content=?1 WHERE origin=?2 AND link=?3 AND EXISTS(SELECT 1 FROM rssSources WHERE sourceUrl=?2 AND lastUpdateTime=?4 AND enabled=1)",params![content,origin,link,revision])?;
-                if count != 1 {
-                    return Err("文章或订阅源已变更".into());
+                if let Some(expected) = expected
+                    && self.source_variable(&origin)? != expected
+                {
+                    return Err("订阅源变量已变更，请重新打开".into());
                 }
-                self.db.execute(
-                    "UPDATE rssStars SET content=? WHERE origin=? AND link=?",
-                    params![content, origin, link],
+                if !self.db.prepare_cached(
+                    "SELECT 1 FROM rssSources WHERE sourceUrl=? AND lastUpdateTime=? AND enabled=1"
+                )?.exists(params![origin, revision])? {
+                    return Err("订阅源已变更，请重新打开".into());
+                }
+                let count = self.db.execute(
+                    "UPDATE rssArticles SET content=?,variable=coalesce(?,variable) WHERE origin=? AND link=?",
+                    params![content, variable, origin, link],
+                )? + self.db.execute(
+                    "UPDATE rssStars SET content=?,variable=coalesce(?,variable) WHERE origin=? AND link=?",
+                    params![content, variable, origin, link],
                 )?;
+                if count == 0 {
+                    return Err("文章或收藏已变更".into());
+                }
                 count
             }
             "starArticle" => {
                 let (origin, link, time): (String, String, i64) = serde_json::from_slice(input)?;
                 let count = self.db.execute(
-                    "INSERT INTO rssStars(origin,sort,title,starTime,link,pubDate,description,content,image,variable)
-                     SELECT origin,sort,title,?3,link,pubDate,description,content,image,variable FROM rssArticles
+                    "INSERT INTO rssStars(origin,sort,title,starTime,link,pubDate,description,content,image,[group],variable)
+                     SELECT origin,sort,title,?3,link,pubDate,description,content,image,
+                            CASE WHEN trim(coalesce([group],''))='' THEN '默认分组' ELSE [group] END,variable
+                     FROM rssArticles
                      WHERE origin=?1 AND link=?2", (origin,link,time))?;
                 if count == 0 {
                     return Err("订阅文章已变更".into());
@@ -701,6 +805,25 @@ impl Store {
                     &queries["Book.refreshFailed"],
                     (url, origin, name, author, time),
                 )?
+            }
+            "orderSelectedBooks" => {
+                let rows: Vec<([String; 4], i32)> = serde_json::from_slice(input)?;
+                let mut slots: Vec<_> = rows.iter().map(|(_, order)| *order).collect();
+                slots.sort_unstable();
+                // Retain the visible slots so a filtered drag never renumbers hidden books.
+                for i in 1..slots.len() {
+                    slots[i] = slots[i].max(slots[i - 1].checked_add(1).ok_or("排序值超出范围")?);
+                }
+                let mut update = self.db.prepare_cached(
+                    "UPDATE books SET [order]=? WHERE bookUrl=? AND origin=? AND name=? AND author=?
+                     AND [order]=? AND (type & 1024)=0",
+                )?;
+                for (([url, origin, name, author], before), after) in rows.iter().zip(slots) {
+                    if update.execute(params![after, url, origin, name, author, before])? != 1 {
+                        return Err("书架已变更，请重新排序".into());
+                    }
+                }
+                rows.len()
             }
             "removeBooks" => {
                 let rows: Vec<[String; 4]> = serde_json::from_slice(input)?;
@@ -786,6 +909,13 @@ impl Store {
                 self.db
                     .execute(&queries["Bookmark.updateText"], (text, note, time))?
             }
+            "deleteHistory" => {
+                let (word, usage, time): (String, i32, i64) = serde_json::from_slice(input)?;
+                self.db.execute(
+                    "DELETE FROM search_keywords WHERE word=? AND usage=? AND lastUseTime=?",
+                    (word, usage, time),
+                )?
+            }
             "recordQuery" => {
                 let (word, time): (String, i64) = serde_json::from_slice(input)?;
                 if word.trim().is_empty() {
@@ -807,8 +937,13 @@ impl Store {
             "editFavorite" => {
                 let (title, group, time, origin, link): (String, String, i64, String, String) =
                     serde_json::from_slice(input)?;
-                self.db
-                    .execute(&queries["RssStar.edit"], (title, group, time, origin, link))?
+                let count = self
+                    .db
+                    .execute(&queries["RssStar.edit"], (title, group, time, origin, link))?;
+                if count == 0 {
+                    return Err("收藏已删除".into());
+                }
+                count
             }
             "elapsed" | "saveGroup" | "deleteGroup" | "showGroup" | "orderGroups"
             | "confirmGroups" | "assignGroups" | "setGroups" | "setUpdates" | "setOrder"
@@ -818,6 +953,76 @@ impl Store {
         };
         Ok(serde_json::to_vec(&count)?)
     }
+}
+
+#[test]
+fn startup_expiry_obeys_search_preference_and_keeps_history_and_permanent_data() -> Result<()> {
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    db.application(
+        "importSources",
+        br#"[false,false,1,[{"bookSourceUrl":"s","bookSourceName":"S"}]]"#,
+    )?;
+    for (url, time) in [("old", 9), ("day", 10), ("recent", 11)] {
+        let args = serde_json::json!(["s",1,"A",time,[{"origin":"s","name":"A","bookUrl":url}]]);
+        db.application("cacheCover", &serde_json::to_vec(&args)?)?;
+    }
+    db.db.execute_batch(
+        "INSERT INTO caches(key,value,deadline) VALUES
+         ('text:4:book1','offline',0),('sourceVariable_s','saved',0),
+         ('expired','old',86400009),('boundary','current',86400010);
+         INSERT INTO search_keywords(word,usage,lastUseTime) VALUES('A',5,1);",
+    )?;
+    assert!(db.application("clearExpired", b"[-1,true]").is_err());
+    assert!(db.application("clearExpired", b"[86400010]").is_err());
+    let keys = |db: &Store, sql: &str| -> rusqlite::Result<Vec<String>> {
+        db.db.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+    };
+    let cache = "SELECT key FROM caches ORDER BY key";
+    let candidates = "SELECT bookUrl FROM searchBooks ORDER BY time";
+    db.application("clearExpired", b"[86400010,false]")?;
+    assert_eq!(keys(&db, candidates)?, ["old", "day", "recent"]);
+    assert_eq!(
+        keys(&db, cache)?,
+        ["boundary", "sourceVariable_s", "text:4:book1"]
+    );
+    db.db.execute_batch(
+        "CREATE TEMP TRIGGER deny_expiry BEFORE DELETE ON searchBooks
+         BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+    )?;
+    assert!(db.application("clearExpired", b"[86400011,true]").is_err());
+    assert_eq!(keys(&db, cache)?.len(), 3);
+    db.db.execute_batch("DROP TRIGGER deny_expiry;")?;
+    db.application("clearExpired", b"[86400010,true]")?;
+    assert_eq!(keys(&db, candidates)?, ["day", "recent"]);
+    assert_eq!(keys(&db, "SELECT word FROM search_keywords")?, ["A"]);
+    Ok(())
+}
+
+#[test]
+fn shrink_database_preserves_records_and_rejects_an_open_transaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("book.db");
+    let mut db = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    db.application("elapsed", br#"["book",30,50]"#)?;
+    db.db.execute_batch(
+        "CREATE TABLE vacancy(data BLOB);
+         INSERT INTO vacancy VALUES(zeroblob(262144));
+         DROP TABLE vacancy;",
+    )?;
+    let free = |db: &Store| {
+        db.db
+            .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i32>(0))
+    };
+    assert!(free(&db)? > 0);
+    db.begin()?;
+    assert!(db.application("shrinkDatabase", b"[]").is_err());
+    assert!(db.in_transaction());
+    db.end(false)?;
+    assert!(db.application("shrinkDatabase", b"[1]").is_err());
+    assert_eq!(db.application("shrinkDatabase", b"[]")?, "[null,[]]");
+    assert_eq!(free(&db)?, 0);
+    assert_eq!(db.records("", 0)?.total, 20);
+    Ok(())
 }
 
 #[test]
@@ -976,5 +1181,31 @@ fn android_toc_defaults_keep_order_and_do_not_replace_local_rules() -> Result<()
     db.db.execute("DELETE FROM txtTocRules WHERE id=-1", [])?;
     db.application("seedToc", b"[]")?;
     assert_eq!(db.rule_list(true, Some("-1"))?, "[]");
+    Ok(())
+}
+
+#[test]
+fn filtered_shelf_order_keeps_hidden_slots_and_rejects_stale_rows() -> Result<()> {
+    let mut store = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+    store.db.execute_batch(
+        "INSERT INTO books(bookUrl,origin,name,author,[order]) VALUES
+         ('a','site','A','',-7),('b','site','B','',2),('c','site','C','',20),('d','site','D','',20);",
+    )?;
+    let rows = |before| {
+        serde_json::to_vec(&serde_json::json!([
+            [["c", "site", "C", ""], 20],
+            [["d", "site", "D", ""], 20],
+            [["a", "site", "A", ""], before]
+        ]))
+    };
+    assert!(store.application("orderSelectedBooks", &rows(-6)?).is_err());
+    store.application("orderSelectedBooks", &rows(-7)?)?;
+    let mut stmt = store
+        .db
+        .prepare("SELECT [order] FROM books ORDER BY bookUrl")?;
+    let orders = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i32>>>()?;
+    assert_eq!(orders, [21, 2, -7, 20]);
     Ok(())
 }

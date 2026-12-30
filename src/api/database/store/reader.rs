@@ -149,14 +149,15 @@ impl Store {
         } else {
             saved
         };
-        let limit = if mode == "text" {
+        let simulated = matches!(mode, "text" | "manga");
+        let limit = if simulated {
             visible = visible.clamp(0, count);
             visible
         } else {
             count
         };
         let index = requested.clamp(0, (limit - 1).max(0));
-        if mode == "text" && index != saved {
+        if simulated && index != saved {
             position = 0;
         }
         let mut out = format!("[{count},{index},{visible},{position},").into_bytes();
@@ -451,6 +452,12 @@ mod tests {
         assert_eq!(limited[2], 1);
         assert_eq!(limited[3], 0);
         assert_eq!(limited[6][1][0], "two");
+        let comic = load(&mut db, "manga", "雪", None)?;
+        assert_eq!(
+            &comic.as_array().unwrap()[..4],
+            &limited.as_array().unwrap()[..4]
+        );
+        assert_eq!(load(&mut db, "cache", "雪", None)?[1], 1);
         Ok(())
     }
 }
