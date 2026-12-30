@@ -667,18 +667,24 @@ impl Store {
                 return self.save_articles(input);
             }
             "saveBookCover" => {
-                let (url, origin, name, author, old, cover): (
+                #[derive(serde::Deserialize)]
+                struct Cover(
                     String,
                     String,
                     String,
                     String,
                     Option<String>,
                     String,
-                ) = serde_json::from_slice(input)?;
+                    #[serde(default)] Option<i64>,
+                );
+                let Cover(url, origin, name, author, old, cover, lookup_time) =
+                    serde_json::from_slice(input)?;
                 let count = self.db.execute(
                     "UPDATE books SET customCoverUrl=?6 WHERE bookUrl=?1 AND origin=?2
-                     AND name=?3 AND author=?4 AND customCoverUrl IS ?5 AND trim(?6)!=''",
-                    params![url, origin, name, author, old, cover],
+                     AND name=?3 AND author=?4 AND customCoverUrl IS ?5 AND trim(?6)!=''
+                     AND (?7 IS NULL OR (lastCheckTime=?7 AND trim(coalesce(coverUrl,''))=''
+                          AND trim(coalesce(customCoverUrl,''))=''))",
+                    params![url, origin, name, author, old, cover, lookup_time],
                 )?;
                 if count != 1 {
                     return Err("书籍或封面已变更，请重新打开".into());

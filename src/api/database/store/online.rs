@@ -865,12 +865,24 @@ fn choosing_a_cover_only_updates_the_matching_book_and_revision() -> Result<()> 
     ]))?;
     db.application("saveBookCover", &input)?;
     assert!(db.application("saveBookCover", &input).is_err());
+    let automatic = |time| serde_json::to_vec(&json!(["a", "s", "书", "甲", null, "规则图", time]));
+    assert!(db.application("saveBookCover", &automatic(8)?).is_err());
     assert!(
         db.db
             .prepare(
                 "SELECT 1 FROM books WHERE coverUrl='原图' AND customCoverUrl='use_default_cover'
          AND durChapterPos=123 AND variable='{}' AND intro='原简介' AND customIntro IS NULL"
             )?
+            .exists([])?
+    );
+    db.db.execute("UPDATE books SET customCoverUrl=NULL", [])?;
+    assert!(db.application("saveBookCover", &automatic(8)?).is_err());
+    db.db.execute("UPDATE books SET coverUrl=NULL", [])?;
+    assert!(db.application("saveBookCover", &automatic(7)?).is_err());
+    db.application("saveBookCover", &automatic(8)?)?;
+    assert!(
+        db.db
+            .prepare("SELECT 1 FROM books WHERE customCoverUrl='规则图' AND durChapterPos=123")?
             .exists([])?
     );
     Ok(())
