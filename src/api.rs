@@ -13,6 +13,7 @@ mod favorites;
 mod feeds;
 pub mod imports;
 mod keyboard;
+mod legacy_source;
 pub mod maintenance;
 pub mod manga;
 pub mod network;
@@ -49,6 +50,9 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
         4 => favorites::edit(bytes),
         5 => bookmarks::book_markdown(bytes),
         6 => update::assets(bytes),
+        50 => serde_json::to_string(
+            &legacy_source::normalize(serde_json::from_slice(bytes).ok()?).ok()?,
+        ),
         49 => {
             let groups: Vec<String> = serde_json::from_slice(bytes).ok()?;
             let groups: Vec<_> = groups.into_iter().map(String::into_bytes).collect();

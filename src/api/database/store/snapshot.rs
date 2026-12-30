@@ -667,6 +667,67 @@ fn android_skips_ignored_preferences_before_decoding_their_values() -> Result<()
 }
 
 #[test]
+fn android_zip_converts_flat_sources_before_merging_without_overwriting_existing_rules()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("library.db");
+    let mut store = Store::open(path.to_str().unwrap(), true, "zh_CN", str::cmp)?;
+    let root = store.backup_root()?;
+    let stage = root.join("import");
+    fs::create_dir_all(&stage)?;
+    let file = stage.join("backup.zip");
+    let write = |url: &str| -> Result<()> {
+        let mut zip = ZipWriter::new(File::create(&file)?);
+        zip.start_file("config.xml", SimpleFileOptions::default())?;
+        zip.write_all(b"<map/>")?;
+        zip.start_file("bookSource.json", SimpleFileOptions::default())?;
+        serde_json::to_writer(
+            &mut zip,
+            &serde_json::json!([
+                {"bookSourceUrl":"new","bookSourceName":"新","bookSourceType":0,
+                 "lastUpdateTime":22,"respondTime":10,"weight":1,"ruleSearch":{"bookList":"ul li"}},
+                {"bookSourceUrl":"old","bookSourceName":"旧","ruleSearchUrl":url,"ruleSearchList":"li|p",
+                 "enable":false,"ruleBookContent":"$p@text","bookSourceType":"AUDIO"}
+            ]),
+        )?;
+        zip.finish()?;
+        Ok(())
+    };
+    let load =
+        |exclude: &[String]| Store::prepare_snapshot(root.clone(), file.to_str().unwrap(), exclude);
+    let count = |store: &Store| {
+        store
+            .db
+            .query_row("SELECT count(*) FROM book_sources", [], |r| {
+                r.get::<_, usize>(0)
+            })
+    };
+    write("invalid|bad")?;
+    assert!(load(&[]).is_err());
+    store.restore_snapshot(load(&["book_sources".into()])?)?;
+    assert_eq!(count(&store)?, 0);
+    write("q=searchKey&p=searchPage")?;
+    store.restore_snapshot(load(&[])?)?;
+    write("replacement")?;
+    store.restore_snapshot(load(&[])?)?;
+    assert_eq!(count(&store)?, 2);
+    let mut stmt = store.db.prepare(
+        "SELECT bookSourceUrl,bookSourceType,enabled,searchUrl,ruleSearch,ruleContent FROM book_sources ORDER BY bookSourceUrl"
+    )?;
+    let mut rows = stmt.query([])?;
+    let new = rows.next()?.unwrap();
+    assert_eq!(new.get::<_, String>(4)?, r#"{"bookList":"ul li"}"#);
+    let old = rows.next()?.unwrap();
+    assert_eq!(old.get::<_, String>(0)?, "old");
+    assert_eq!(old.get::<_, i64>(1)?, 1);
+    assert_eq!(old.get::<_, i64>(2)?, 0);
+    assert_eq!(old.get::<_, String>(3)?, "q={{key}}&p={{page}}");
+    assert_eq!(old.get::<_, String>(4)?, r#"{"bookList":"li||p"}"#);
+    assert_eq!(old.get::<_, String>(5)?, r#"{"content":"p@text"}"#);
+    Ok(())
+}
+
+#[test]
 fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("library.db");

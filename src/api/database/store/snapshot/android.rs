@@ -159,6 +159,9 @@ pub(super) fn prepare(
                 if !record.is_object() {
                     return Err(format!("备份记录格式无效 {file}").into());
                 }
+                if table == "book_sources" {
+                    record = crate::api::legacy_source::normalize(record)?;
+                }
                 if table == "books" && local_origin(&record["origin"]) {
                     if skip("local") {
                         continue;
