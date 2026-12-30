@@ -591,7 +591,12 @@ impl Store {
                     }
                     drafts.push(draft);
                 }
-                self.import_sources(&serde_json::to_vec(&(rss, true, revision, drafts))?)?
+                let inserted =
+                    self.import_sources(&serde_json::to_vec(&(rss, true, revision, drafts))?)?;
+                if action == "reviewSources" && !rss && inserted != 0 {
+                    self.normalize_sources()?;
+                }
+                inserted
             }
             "removeSelected" => {
                 let (books, rows): (bool, Vec<Value>) = serde_json::from_slice(input)?;
@@ -1311,6 +1316,73 @@ fn speech_import_compares_milliseconds_and_keeps_revision_checks() -> Result<()>
     );
     assert_eq!(times(&db, revision)?, [1_750_000_000_000]);
     db.application("deleteSpeech", b"[7,1750000000000501]")?;
+    Ok(())
+}
+
+#[test]
+fn reviewed_books_only_normalize_duplicate_or_out_of_range_source_orders() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let book = |url: &str, order: i32| json!({"bookSourceUrl":url,"bookSourceName":url,"customOrder":order,"lastUpdateTime":27});
+    let orders = |db: &Store| -> Result<Vec<(String, i32)>> {
+        Ok(db
+            .db
+            .prepare("SELECT bookSourceUrl,customOrder FROM book_sources ORDER BY customOrder")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let review = |db: &mut Store, row: Value| {
+        db.application(
+            "reviewSources",
+            json!([false, [[null, row]], 88]).to_string().as_bytes(),
+        )
+    };
+    review(&mut db, book("A", 99999))?;
+    review(&mut db, book("B", -99999))?;
+    assert_eq!(orders(&db)?, [("B".into(), -99999), ("A".into(), 99999)]);
+    review(&mut db, book("C", 99999))?;
+    assert_eq!(
+        orders(&db)?,
+        [("B".into(), 0), ("A".into(), 1), ("C".into(), 2)]
+    );
+    review(&mut db, book("D", -100000))?;
+    review(&mut db, book("E", 100000))?;
+    assert_eq!(
+        orders(&db)?,
+        [
+            ("D".into(), 0),
+            ("B".into(), 1),
+            ("A".into(), 2),
+            ("C".into(), 3),
+            ("E".into(), 4)
+        ]
+    );
+    assert_eq!(
+        db.import_versions("book_sources", &[("A".into(), 88)])?,
+        [27]
+    );
+    db.application(
+        "importSources",
+        &serde_json::to_vec(&json!([false, false, 42, [book("F", 4)]]))?,
+    )?;
+    db.application(
+        "reviewSources",
+        br#"[true,[[null,{"sourceUrl":"feed","sourceName":"RSS","customOrder":100000}]],33]"#,
+    )?;
+    assert_eq!(orders(&db)?.last(), Some(&("F".into(), 4)));
+    assert_eq!(
+        db.db
+            .query_row("SELECT customOrder FROM rssSources", [], |r| r
+                .get::<_, i32>(0))?,
+        100000
+    );
+    db.db.execute_batch("CREATE TRIGGER reject_order BEFORE UPDATE OF customOrder ON book_sources BEGIN SELECT RAISE(ABORT,'busy'); END;")?;
+    assert!(review(&mut db, book("G", 4)).is_err());
+    assert_eq!(orders(&db)?.len(), 6);
+    assert_eq!(
+        db.import_versions("book_sources", &[("G".into(), 88)])?,
+        [88]
+    );
     Ok(())
 }
 

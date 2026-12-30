@@ -223,7 +223,7 @@ impl Store {
         self.update_orders(table, ids.into_iter().zip(orders))
     }
 
-    fn normalize_sources(&self) -> Result<()> {
+    pub(super) fn normalize_sources(&self) -> Result<()> {
         let queries = &self.catalog.queries;
         if self.edge("BookSource", false)? <= 99999
             && self.edge("BookSource", true)? >= -99999
