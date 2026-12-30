@@ -118,7 +118,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Store {
-    fn android_pdf_bookmarks(&self, bytes: Vec<u8>, hidden: bool) -> Result<Vec<u8>> {
+    pub(super) fn pdf_bookmark_pages(&self) -> Result<HashMap<i64, usize>> {
         // Only convert bookmarks tied to an actual per-page PDF row. Restored
         // Android marks without an attached file are already in chapter units.
         let mut query = self.db.prepare(
@@ -130,9 +130,13 @@ impl Store {
              AND NOT EXISTS(SELECT 1 FROM books other WHERE other.name=b.name
              AND other.author=b.author AND other.bookUrl!=b.bookUrl)",
         )?;
-        let pages = query
+        Ok(query
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?)))?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn android_pdf_bookmarks(&self, bytes: Vec<u8>, hidden: bool) -> Result<Vec<u8>> {
+        let pages = self.pdf_bookmark_pages()?;
         if pages.is_empty() {
             return Ok(bytes);
         }
@@ -799,6 +803,20 @@ fn android_pdf_segments_restore_the_last_page_and_round_trip_only_matched_bookma
             .db
             .query_row("SELECT totalChapterNum FROM books", [], |r| r.get(0))?;
         assert_eq!(count, 24);
+        let sections: Vec<Value> = serde_json::from_str(&store.view(if hidden {
+            "bookmarksNoTitle"
+        } else {
+            "bookmarks"
+        })?)?;
+        let marks: Vec<_> = sections.iter().map(|s| &s["entries"][0]).collect();
+        let shown = marks.iter().find(|m| m["time"] == 101).unwrap();
+        assert_eq!(shown["chapterIndex"], 2);
+        assert_eq!(shown["chapterName"], "分段_2");
+        assert_eq!(shown["chapterPos"], pos);
+        assert_eq!(
+            marks.iter().find(|m| m["time"] == 102).unwrap()["chapterName"],
+            "第二章"
+        );
         let settings =
             serde_json::json!({"xml":"<map/>","readConfig":[{"titleMode":if hidden {2}else{0}}]});
         let result: Value = serde_json::from_str(&store.snapshot(settings, true)?()?)?;

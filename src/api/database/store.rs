@@ -342,7 +342,15 @@ impl Store {
             }
             "keyboardAssists" => Ok(serde_json::to_string(&self.keyboard()?)?),
             "ruleSubs" => self.subscriptions(),
-            "bookmarks" => crate::api::bookmarks::stored(query("Bookmark.all")?),
+            "bookmarks" | "bookmarksNoTitle" => {
+                let _snapshot = self.read_snapshot()?;
+                let pages = self.pdf_bookmark_pages()?;
+                crate::api::bookmarks::stored(query("Bookmark.all")?, |time| {
+                    pages.get(&time).map(|&index| {
+                        local::android_pdf_progress(index, page == "bookmarksNoTitle")
+                    })
+                })
+            }
             "favorites" => crate::api::favorites::stored(query("RssStar.list")?),
             "dictRules" | "txtTocRules" => self.rule_list(page == "txtTocRules", None),
             _ => Err("Unknown database view".into()),

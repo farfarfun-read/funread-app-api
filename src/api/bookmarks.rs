@@ -27,9 +27,10 @@ pub fn sections(input: &[u8]) -> serde_json::Result<String> {
 
 pub(super) fn stored(
     mut stmt: rusqlite::CachedStatement<'_>,
+    pdf_position: impl Fn(i64) -> Option<(usize, String, usize)>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let rows = stmt.query_map([], |row| {
-        Ok(Bookmark {
+        let mut mark = Bookmark {
             time: row.get("time")?,
             book_name: row.get("bookName")?,
             book_author: row.get("bookAuthor")?,
@@ -38,7 +39,13 @@ pub(super) fn stored(
             chapter_name: row.get("chapterName")?,
             book_text: row.get("bookText")?,
             content: row.get("content")?,
-        })
+        };
+        if let Some((chapter, title, position)) = pdf_position(mark.time) {
+            mark.chapter_index = chapter as i32;
+            mark.chapter_name = title;
+            mark.chapter_pos = position as i32;
+        }
+        Ok(mark)
     })?;
     Ok(grouped(rows.collect::<rusqlite::Result<_>>()?)?)
 }
