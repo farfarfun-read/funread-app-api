@@ -141,16 +141,9 @@ impl Store {
             let Some(&page) = mark["time"].as_i64().and_then(|id| pages.get(&id)) else {
                 continue;
             };
-            let chapter = page / super::local::PDF_CHAPTER_SIZE;
-            let offset = page % super::local::PDF_CHAPTER_SIZE;
-            let title = format!("分段_{chapter}");
-            let heading = if hidden || offset == 0 {
-                0
-            } else {
-                title.encode_utf16().count() + 1
-            };
+            let (chapter, title, position) = super::local::android_pdf_progress(page, hidden);
             mark["chapterIndex"] = chapter.into();
-            mark["chapterPos"] = (heading + offset).into();
+            mark["chapterPos"] = position.into();
             mark["chapterName"] = title.into();
         }
         Ok(serde_json::to_vec(&rows)?)
@@ -735,7 +728,7 @@ fn android_pdf_segments_restore_the_last_page_and_round_trip_only_matched_bookma
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&path, "%PDF-1.5")?;
         let url = path.to_str().unwrap();
-        let pos = if hidden { 2 } else { 7 };
+        let pos = if hidden { 4 } else { 9 };
         store.db.execute_batch(
             "INSERT INTO books(bookUrl,name,origin,originName,type,totalChapterNum,durChapterIndex,durChapterTitle)
              VALUES('pending-local:old','画册','loc_book','画册.pdf',264,3,2,'分段_2');

@@ -1,4 +1,4 @@
-use super::{Result, Store, bookshelf};
+use super::{Result, Store, bookshelf, local};
 use crate::api::{
     books,
     progress::{self, Action, BookProgress},
@@ -20,6 +20,8 @@ struct Book {
     dur_chapter_pos: i32,
     dur_chapter_title: Option<String>,
     dur_chapter_time: i64,
+    #[serde(default)]
+    pdf_title_hidden: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -54,12 +56,18 @@ impl Store {
             return Err("本地阅读进度超出目录".into());
         }
         let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
-        let remote = remote
+        // An upgraded Android directory may already be in ten-page chapters.
+        let pdf = book.origin == "loc_book"
+            && book.book_url.to_ascii_lowercase().ends_with(".pdf")
+            && self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM chapters WHERE bookUrl=? AND [index]=0 AND title='第 1 页'",
+                )?
+                .exists([&book.book_url])?;
+        let mut remote = remote
             .map(|text| BookProgress::decode(&units(&text)).ok_or("远程阅读进度无效"))
             .transpose()?;
-        let position = remote
-            .as_ref()
-            .map(|r| (r.dur_chapter_index, r.dur_chapter_pos));
         let chapter_title = |row: &BookProgress<Vec<u16>>| -> Result<String> {
             let title: String = self.db.query_row(
                 "SELECT title FROM chapters WHERE bookUrl=? AND [index]=?",
@@ -75,7 +83,7 @@ impl Store {
             }
             Ok(title)
         };
-        if let Some(row) = &remote {
+        if let Some(row) = &mut remote {
             if row.name != units(&book.name) || row.author != units(&book.author) {
                 return Err("远端书名或作者不匹配".into());
             }
@@ -85,6 +93,29 @@ impl Store {
             {
                 return Err("远程阅读进度超出目录".into());
             }
+            if pdf {
+                let title = row
+                    .dur_chapter_title
+                    .as_deref()
+                    .map(String::from_utf16)
+                    .transpose()?;
+                // Earlier Flutter uploads used physical pages at position zero.
+                if row.dur_chapter_pos != 0
+                    && !title.as_deref().is_some_and(|s| s.starts_with("分段_"))
+                {
+                    return Err("无法确认远端 PDF 进度对应的页码".into());
+                }
+                let page = local::pdf_progress(
+                    chapters as usize,
+                    row.dur_chapter_index as usize,
+                    title.as_deref(),
+                    row.dur_chapter_pos as usize,
+                    book.pdf_title_hidden,
+                )?;
+                row.dur_chapter_index = page as i32;
+                row.dur_chapter_pos = 0;
+                row.dur_chapter_title = Some(units(&format!("第 {} 页", page + 1)));
+            }
             if matches!(
                 direction,
                 Some(ReaderDirection::Overwrite | ReaderDirection::Sync)
@@ -92,6 +123,9 @@ impl Store {
                 chapter_title(row)?;
             }
         }
+        let position = remote
+            .as_ref()
+            .map(|r| (r.dur_chapter_index, r.dur_chapter_pos));
         // Reader menu commands are directional. Neither a missing download nor
         // a server position ahead of the reader may silently reverse the action.
         let decision = match (direction, position) {
@@ -106,7 +140,7 @@ impl Store {
             {
                 return Err("远端记录时间较新，未覆盖".into());
             }
-            let data = BookProgress {
+            let mut data = BookProgress {
                 name: units(&book.name),
                 author: units(&book.author),
                 dur_chapter_index: local.0,
@@ -114,6 +148,13 @@ impl Store {
                 dur_chapter_time: book.dur_chapter_time,
                 dur_chapter_title: book.dur_chapter_title.as_deref().map(units),
             };
+            if pdf {
+                let (chapter, title, pos) =
+                    local::android_pdf_progress(local.0 as usize, book.pdf_title_hidden);
+                data.dur_chapter_index = chapter as i32;
+                data.dur_chapter_title = Some(units(&title));
+                data.dur_chapter_pos = pos as i32;
+            }
             let text = data.upload_json(false).ok_or("无法导出阅读进度")?;
             return Ok(serde_json::to_vec(&("upload", text))?);
         }
@@ -205,6 +246,30 @@ impl Store {
         }
         Ok(br#"["equal"]"#.to_vec())
     }
+}
+
+#[test]
+fn pdf_sync_round_trips_heading_offsets_and_rejects_pages_outside_the_chapter() -> Result<()> {
+    for hidden in [false, true] {
+        for page in 0..103 {
+            let (chapter, title, pos) = local::android_pdf_progress(page, hidden);
+            assert_eq!(
+                local::pdf_progress(103, chapter, Some(&title), pos, hidden)?,
+                page
+            );
+        }
+        let (_, title, pos) = local::android_pdf_progress(102, hidden);
+        assert_eq!(pos, if hidden { 4 } else { 10 });
+        assert_eq!(
+            local::pdf_progress(103, 10, Some(&title), pos + 1, hidden)?,
+            102
+        );
+        assert!(local::pdf_progress(103, 10, Some(&title), pos + 2, hidden).is_err());
+        assert!(local::pdf_progress(103, 9, Some(&title), pos, hidden).is_err());
+        assert!(local::pdf_progress(103, 0, Some("分段_0"), 25, hidden).is_err());
+        assert_eq!(local::pdf_progress(103, 8, Some("第 9 页"), 0, hidden)?, 8);
+    }
+    Ok(())
 }
 
 #[test]

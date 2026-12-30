@@ -818,11 +818,22 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub(super) const PDF_CHAPTER_SIZE: usize = 10;
+const PDF_CHAPTER_SIZE: usize = 10;
 
-// PdfFile.kt uses a zero-based group of ten images per chapter. Each image
-// occupies one UTF-16 unit after the optional heading in TextChapterLayout.
-fn pdf_progress(
+pub(super) fn android_pdf_progress(page: usize, hidden: bool) -> (usize, String, usize) {
+    let chapter = page / PDF_CHAPTER_SIZE;
+    let offset = page % PDF_CHAPTER_SIZE;
+    let title = format!("分段_{chapter}");
+    let heading = if hidden || offset == 0 {
+        0
+    } else {
+        title.encode_utf16().count() + 1
+    };
+    (chapter, title, heading + 2 * offset)
+}
+
+// TextChapterLayout appends one placeholder and one paragraph break per PDF image.
+pub(super) fn pdf_progress(
     count: usize,
     index: usize,
     title: Option<&str>,
@@ -845,7 +856,7 @@ fn pdf_progress(
     } else {
         title.encode_utf16().count() + 1
     };
-    let offset = pos.saturating_sub(heading);
+    let offset = pos.saturating_sub(heading) / 2;
     index
         .checked_mul(PDF_CHAPTER_SIZE)
         .and_then(|n| n.checked_add(offset))
