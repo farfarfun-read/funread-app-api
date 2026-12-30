@@ -161,7 +161,10 @@ pub(super) fn prepare(
                         continue;
                     }
                     // Only retain identity and progress. A backup must never select a file to read.
-                    let id = serde_json::to_string(&(&record["name"], &record["author"]))?;
+                    let id = serde_json::to_string(&(
+                        &record["name"],
+                        record["author"].as_str().unwrap_or_default(),
+                    ))?;
                     let mut kind = 264;
                     if let Some(config) = record["readConfig"].as_object_mut() {
                         config.remove("archiveName");
@@ -263,7 +266,12 @@ fn android_archives_keep_safe_names_and_progress_without_private_locations() -> 
     );
     let text = serde_json::to_vec(books)?;
     assert!(!std::str::from_utf8(&text)?.contains("private"));
-    assert_eq!(export("books", &text)?.1, b"[]");
+    assert_eq!(export("books", &text, &Value::Null)?.1, b"[]");
+    let (_, saved) = export("books", &text, &serde_json::json!({"localProgress":true}))?;
+    assert!(!std::str::from_utf8(&saved)?.contains("private"));
+    let again = prepare(&names, |_| Ok(saved.clone()), &[])?;
+    assert_eq!(again.android_pending, Some(3));
+    assert_eq!(again.data["books"], *books);
     let skipped = prepare(&names, |_| Ok(archive.clone()), &["local".into()])?;
     assert_eq!(skipped.android_pending, Some(0));
     assert_eq!(skipped.data["books"].len(), 1);
@@ -289,22 +297,137 @@ fn remote_backup_never_uses_the_archived_address_or_file_as_a_live_source() -> R
     for value in ["content://", "sensitive", "host.invalid", "pass"] {
         assert!(!text.contains(value));
     }
+    let mut local = serde_json::json!({
+        "name":"河", "author":"", "origin":"webDav::https://host.invalid/private",
+        "bookUrl":"content://private", "coverUrl":"/private/cover", "originName":"/private/河.txt",
+        "variable":"private", "readConfig":{"archiveName":"../private.zip","ttsEngine":"/private/voice",
+          "/private":true, "startDate":{"year":2026,"month":12,"day":28}, "imageStyle":"SINGLE", "pageAnim":0}
+    });
+    local_progress(&mut local, false)?;
+    assert_eq!(local["origin"], "loc_book");
+    assert!(
+        local["bookUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("pending-local:/")
+    );
+    assert!(!local.to_string().contains("private"));
+    assert_eq!(
+        local["readConfig"],
+        serde_json::json!({
+            "startDate":{"year":2026,"month":12,"day":28},"imageStyle":"SINGLE","pageAnim":0
+        })
+    );
+    local["readConfig"] = serde_json::json!(["private"]);
+    local_progress(&mut local, false)?;
+    assert!(local["readConfig"].is_null());
     let skipped = prepare(&names, |_| Ok(archive.clone()), &["local".into()])?;
     assert_eq!(skipped.android_pending, Some(0));
     assert_eq!(skipped.data["books"].len(), 1);
     Ok(())
 }
 
-pub(super) fn export(table: &'static str, bytes: &[u8]) -> Result<(&'static str, Vec<u8>)> {
+// Android looks up missing local books by originName. Do not give the receiving
+// app a usable path, a WebDAV URL, or a private cover or download address.
+fn local_progress(record: &mut Value, hidden: bool) -> Result<()> {
+    use super::super::local::{android_pdf_progress, valid_archive_name};
+    use sha2::{Digest, Sha256};
+
+    let id = Sha256::digest(serde_json::to_vec(&(&record["name"], &record["author"]))?);
+    let archive = record["readConfig"]["archiveName"]
+        .as_str()
+        .or_else(|| record["origin"].as_str()?.strip_prefix("loc_book::"))
+        .filter(|name| valid_archive_name(name));
+    let origin = archive.map_or_else(
+        || "loc_book".to_string(),
+        |name| format!("loc_book::{name}"),
+    );
+    let kind = if archive.is_some() { 264 | 512 } else { 264 };
+    if record["bookUrl"]
+        .as_str()
+        .is_some_and(|url| url.ends_with(".pdf"))
+        && let (Some(page), Some(count)) = (
+            record["durChapterIndex"].as_u64(),
+            record["totalChapterNum"].as_u64(),
+        )
+        && page < count
+        && count <= 50000
+        && (record["durChapterTitle"] == format!("第 {} 页", page + 1)
+            || record["latestChapterTitle"] == format!("第 {count} 页"))
+    {
+        let (chapter, title, position) = android_pdf_progress(page as usize, hidden);
+        let (last, latest, _) = android_pdf_progress(count as usize - 1, hidden);
+        record["durChapterIndex"] = chapter.into();
+        record["durChapterTitle"] = title.into();
+        record["durChapterPos"] = position.into();
+        record["totalChapterNum"] = (last + 1).into();
+        record["latestChapterTitle"] = latest.into();
+    }
+    record
+        .as_object_mut()
+        .ok_or("无效本地书记录")?
+        .retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "name"
+                    | "author"
+                    | "originName"
+                    | "group"
+                    | "order"
+                    | "wordCount"
+                    | "charset"
+                    | "readConfig"
+                    | "latestChapterTitle"
+                    | "latestChapterTime"
+                    | "totalChapterNum"
+                    | "durChapterIndex"
+                    | "durChapterTitle"
+                    | "durChapterPos"
+                    | "durChapterTime"
+            )
+        });
+    if let Some(config) = record.get_mut("readConfig").and_then(Value::as_object_mut) {
+        config.retain(|key, value| match key.as_str() {
+            "pageAnim" | "delTag" | "startChapter" | "dailyChapters" => value.is_i64(),
+            "reverseToc" | "reSegment" | "useReplaceRule" | "splitLongChapter"
+            | "readSimulating" => value.is_boolean(),
+            "imageStyle" => matches!(value.as_str(), Some("DEFAULT" | "FULL" | "SINGLE" | "TEXT")),
+            "startDate" => value.as_object().is_some_and(|date| {
+                date.len() == 3
+                    && ["year", "month", "day"]
+                        .iter()
+                        .all(|key| value[*key].is_i64())
+            }),
+            _ => false,
+        });
+    } else if let Some(config) = record.get_mut("readConfig") {
+        *config = Value::Null;
+    }
+    if record["originName"]
+        .as_str()
+        .is_some_and(|s| s.contains(['/', '\\', ':']) || s.contains(char::is_control))
+    {
+        record["originName"] = "".into();
+    }
+    record["bookUrl"] = format!("pending-local:/{id:x}").into();
+    record["origin"] = origin.into();
+    record["tocUrl"] = "".into();
+    record["type"] = kind.into();
+    Ok(())
+}
+
+pub(super) fn export(
+    table: &'static str,
+    bytes: &[u8],
+    settings: &Value,
+) -> Result<(&'static str, Vec<u8>)> {
     let rows: super::Rows = serde_json::from_slice(bytes)?;
     let columns = &rows[0];
     let mut records = Vec::new();
     for row in rows.iter().skip(1) {
-        if table == "books" {
-            let origin = &row[super::index(columns, "origin")?];
-            if local_origin(origin) {
-                continue;
-            }
+        let local = table == "books" && local_origin(&row[super::index(columns, "origin")?]);
+        if local && settings["localProgress"] != true {
+            continue;
         }
         let mut record = serde_json::Map::new();
         for (column, value) in columns.iter().zip(row) {
@@ -332,6 +455,10 @@ pub(super) fn export(table: &'static str, bytes: &[u8]) -> Result<(&'static str,
                 _ => value.clone(),
             };
             record.insert(key.to_owned(), value);
+        }
+        let mut record = Value::Object(record);
+        if local {
+            local_progress(&mut record, settings["readConfig"][0]["titleMode"] == 2)?;
         }
         records.push(record);
     }

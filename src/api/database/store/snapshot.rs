@@ -189,7 +189,7 @@ impl Store {
             let bytes = Self::read_rows(&mut stmt, [], false)?;
             let bytes = self.snapshot_versions(table, bytes)?;
             let (table, bytes) = if legacy {
-                let (name, bytes) = android::export(table, &bytes)?;
+                let (name, bytes) = android::export(table, &bytes, &settings)?;
                 if table == "bookmarks" {
                     (
                         name,
@@ -817,13 +817,18 @@ fn android_pdf_segments_restore_the_last_page_and_round_trip_only_matched_bookma
             marks.iter().find(|m| m["time"] == 102).unwrap()["chapterName"],
             "第二章"
         );
-        let settings =
-            serde_json::json!({"xml":"<map/>","readConfig":[{"titleMode":if hidden {2}else{0}}]});
+        let settings = serde_json::json!({"xml":"<map/>","localProgress":true,"readConfig":[{"titleMode":if hidden {2}else{0}}]});
         let result: Value = serde_json::from_str(&store.snapshot(settings, true)?()?)?;
         let (mut zip, _) =
             Store::open_snapshot(&store.backup_root()?, result[0].as_str().unwrap())?;
         let shelf: Vec<Value> = serde_json::from_reader(zip.by_name("bookshelf.json")?)?;
-        assert!(shelf.is_empty());
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[0]["durChapterIndex"], 2);
+        assert_eq!(shelf[0]["durChapterTitle"], "分段_2");
+        assert_eq!(shelf[0]["durChapterPos"], pos);
+        assert_eq!(shelf[0]["totalChapterNum"], 3);
+        assert_eq!(shelf[0]["latestChapterTitle"], "分段_2");
+        assert!(!serde_json::to_string(&shelf)?.contains(url));
         let marks: Vec<Value> = serde_json::from_reader(zip.by_name("bookmark.json")?)?;
         let restored = marks.iter().find(|m| m["time"] == 101).unwrap();
         assert_eq!(restored["chapterName"], "分段_2");
