@@ -1179,13 +1179,10 @@ impl Store {
             let write = || -> Result<()> {
                 let db = &store.db;
                 if let Some(web) = &options.web_file
-                    && (!db
-                        .prepare_cached(
-                            "SELECT 1 FROM book_sources WHERE bookSourceUrl=? AND lastUpdateTime=?
-                         AND enabled=1 AND bookSourceType=3",
-                        )?
-                        .exists((&web.origin, web.revision))?
-                        || store.source_variable(&web.origin)? != web.source_variable)
+                    && (!matches!(
+                        store.source_for_result(&web.origin, web.revision, web.from_explore),
+                        Ok((_, 3, _))
+                    ) || store.source_variable(&web.origin)? != web.source_variable)
                 {
                     return Err("书源已变更，请刷新后重试".into());
                 }
@@ -2320,6 +2317,63 @@ fn web_file_import_checks_source_before_merging_display_fields() -> Result<()> {
             .db
             .query_row("SELECT count(*) FROM chapters", [], |r| r.get::<_, i32>(0))?,
         1
+    );
+    Ok(())
+}
+
+#[test]
+fn web_file_import_rechecks_the_discovery_switch_on_commit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let setup = serde_json::json!([false, false, 11, [{
+        "bookSourceUrl":"s", "bookSourceName":"发现", "bookSourceType":3,
+        "enabled":false, "enabledExplore":true, "exploreUrl":"/explore"
+    }]]);
+    store.application("importSources", &serde_json::to_vec(&setup)?)?;
+    let path = root.path().join("books/discovery/book.txt");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, "泉水叮咚")?;
+    let prepare = |explore: bool| {
+        let options = serde_json::from_value(serde_json::json!({
+            "webFile":{"origin":"s","revision":11,"sourceVariable":"","fromExplore":explore,
+            "name":"山泉","author":"乙"}
+        }))?;
+        Store::prepare_import(
+            path.to_str().unwrap().into(),
+            "山泉.txt".into(),
+            15,
+            &[],
+            None,
+            None,
+            options,
+        )
+    };
+    assert!(prepare(false)?(&mut store).is_err());
+    let stale = prepare(true)?;
+    store
+        .db
+        .execute("UPDATE book_sources SET enabled=1,enabledExplore=0", [])?;
+    assert!(stale(&mut store).is_err());
+    store.db.execute(
+        "UPDATE book_sources SET enabled=0,enabledExplore=1,exploreUrl=' '",
+        [],
+    )?;
+    assert!(prepare(true)?(&mut store).is_err());
+    assert!(!store.db.prepare("SELECT 1 FROM books")?.exists([])?);
+    store
+        .db
+        .execute("UPDATE book_sources SET exploreUrl='/explore'", [])?;
+    prepare(true)?(&mut store)?;
+    assert!(
+        store
+            .db
+            .prepare("SELECT 1 FROM books WHERE origin='loc_book' AND type=264")?
+            .exists([])?
     );
     Ok(())
 }

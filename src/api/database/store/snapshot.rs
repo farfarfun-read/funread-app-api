@@ -124,9 +124,16 @@ impl Store {
 
     pub(crate) fn snapshot(
         &self,
-        settings: Value,
+        mut settings: Value,
         legacy: bool,
     ) -> Result<impl FnOnce() -> Result<String> + use<>> {
+        // Credentials are never settings. Detach them before any manifest serialization.
+        let accounts = settings
+            .as_object_mut()
+            .and_then(|fields| fields.remove("androidAccounts"));
+        if !legacy && accounts.is_some() {
+            return Err("仅原版备份可包含加密账号".into());
+        }
         let root = self.backup_root()?;
         let _snapshot = self.read_snapshot()?;
         let mut data = BTreeMap::new();
@@ -156,7 +163,7 @@ impl Store {
             data.insert(table, bytes);
         }
         let mut files = Vec::new();
-        let (manifest, metadata) = if legacy {
+        let (manifest, mut metadata) = if legacy {
             let xml = settings
                 .as_str()
                 .or_else(|| settings["xml"].as_str())
@@ -219,6 +226,16 @@ impl Store {
             return Err("备份元数据过大".into());
         }
         Ok(move || {
+            // Derive keys outside the database lock, before creating any files.
+            if let Some(options) = accounts {
+                if let Some(bytes) = accounts::protect(&options, &mut metadata)? {
+                    size += bytes.len() as u64;
+                    data.insert("servers", bytes);
+                }
+                if size + metadata.len() as u64 > LIMIT {
+                    return Err("备份元数据过大".into());
+                }
+            }
             fs::create_dir_all(&root)?;
             let tmp = tempfile::tempdir_in(&root)?;
             let path = tmp.path().join("FunRead.zip");

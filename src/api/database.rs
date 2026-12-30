@@ -36,6 +36,8 @@ pub(crate) struct ImportOptions {
 pub(crate) struct WebFile {
     origin: String,
     revision: i64,
+    #[serde(default)]
+    from_explore: bool,
     saved_revision: Option<i64>,
     source_variable: String,
     name: String,

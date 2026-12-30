@@ -18,6 +18,8 @@ struct OnlineBook {
     custom_cover_url: Option<String>,
     #[serde(default)]
     reverse_toc: bool,
+    #[serde(default)]
+    from_explore: bool,
     kind: Option<String>,
     word_count: Option<String>,
     variable: Option<String>,
@@ -108,21 +110,34 @@ impl Store {
         Ok(changed)
     }
 
+    pub(super) fn source_for_result(
+        &self,
+        origin: &str,
+        revision: i64,
+        explore: bool,
+    ) -> Result<(String, i32, i32)> {
+        // Android exposes discovery and search as independent source switches.
+        Ok(self.db.query_row(
+            "SELECT bookSourceName, bookSourceType, customOrder FROM book_sources
+             WHERE bookSourceUrl=?1 AND lastUpdateTime=?2 AND
+               CASE WHEN ?3 THEN enabledExplore=1 AND trim(exploreUrl)<>'' ELSE enabled=1 END",
+            (origin, revision, explore),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     pub(super) fn cache_candidates(&self, input: &[u8], action: &str) -> Result<usize> {
         let (origin, revision, name, now, rows): (String, i64, Option<String>, i64, Vec<Value>) =
             serde_json::from_slice(input)?;
+        let explore = action == "cacheExplore";
+        let action = if explore { "cacheSearch" } else { action };
         if (action == "cacheSearch") != name.is_none()
             || name.as_ref().is_some_and(|s| s.trim().is_empty())
             || now < revision
         {
             return Err("无效的换源结果".into());
         }
-        let (label, kind, order): (String, i32, i32) = self.db.query_row(
-            "SELECT bookSourceName,bookSourceType,customOrder FROM book_sources
-             WHERE bookSourceUrl=? AND lastUpdateTime=? AND enabled=1",
-            (&origin, revision),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        let (label, kind, order) = self.source_for_result(&origin, revision, explore)?;
         if action == "cacheCandidates" {
             self.db.execute(
                 "DELETE FROM searchBooks WHERE origin=? AND name=? AND time<=?",
@@ -192,9 +207,11 @@ impl Store {
         if book.name.trim().is_empty() || url.is_empty() || book.origin == "loc_book" {
             return Err("书名、书籍地址或目录无效".into());
         }
-        let (origin_name, source_type): (String, i32) = self.db.query_row(
-            "SELECT bookSourceName,bookSourceType FROM book_sources WHERE bookSourceUrl=? AND lastUpdateTime=? AND enabled=1",
-            (&book.origin,source_time), |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let explore = book.from_explore
+            && previous.is_null()
+            && matches!(action, "onlineBook" | "previewOnline");
+        let (origin_name, source_type, _) =
+            self.source_for_result(&book.origin, source_time, explore)?;
         // A URL or list import can put a file source on the shelf before the user picks
         // a file. It has no chapters and can never replace an existing book or preview.
         let file = source_type == 3;
@@ -703,6 +720,44 @@ fn search_pages_preserve_other_matches_and_reject_stale_updates() -> Result<()> 
         db.application("cacheSearch", &page(13, json!([b]))?)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn discovery_uses_its_own_source_switch_and_revision() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let source = json!({"bookSourceUrl":"s","bookSourceName":"源","enabled":false,
+        "enabledExplore":true,"exploreUrl":"推荐::/list"});
+    db.application(
+        "importSources",
+        &serde_json::to_vec(&json!([false, false, 7, [source]]))?,
+    )?;
+    let row = json!({"bookUrl":"url","origin":"s","name":"书","author":"甲"});
+    let page = serde_json::to_vec(&json!(["s", 7, null, 8, [row]]))?;
+    let change = serde_json::to_vec(&json!(["s", 7, "书", 8, [row]]))?;
+    assert!(db.application("cacheSearch", &page).is_err());
+    assert!(db.application("cacheCandidates", &change).is_err());
+    db.application("cacheExplore", &page)?;
+    assert!(
+        db.db
+            .prepare("SELECT 1 FROM searchBooks WHERE origin='s' AND bookUrl='url'")?
+            .exists([])?
+    );
+    db.db
+        .execute("UPDATE book_sources SET enabledExplore=0, enabled=1", [])?;
+    assert!(db.application("cacheExplore", &page).is_err());
+    db.application("cacheSearch", &page)?;
+    db.db.execute(
+        "UPDATE book_sources SET enabledExplore=1, exploreUrl='   '",
+        [],
+    )?;
+    assert!(db.application("cacheExplore", &page).is_err());
+    db.db.execute(
+        "UPDATE book_sources SET exploreUrl='/list', lastUpdateTime=8",
+        [],
+    )?;
+    assert!(db.application("cacheExplore", &page).is_err());
     Ok(())
 }
 

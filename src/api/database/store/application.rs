@@ -323,7 +323,7 @@ impl Store {
                 }
             }
             "importSources" => self.import_sources(input)?,
-            "cacheCandidates" | "cacheCover" | "cacheSearch" => {
+            "cacheCandidates" | "cacheCover" | "cacheSearch" | "cacheExplore" => {
                 self.cache_candidates(input, action)?
             }
             "onlineBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
