@@ -27,6 +27,22 @@ pub(crate) struct ImportOptions {
     pub remote_revision: Option<i64>,
     #[serde(rename = "archiveName")]
     pub archive_name: Option<String>,
+    #[serde(rename = "webFile")]
+    pub web_file: Option<WebFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WebFile {
+    origin: String,
+    revision: i64,
+    saved_revision: Option<i64>,
+    source_variable: String,
+    name: String,
+    author: String,
+    intro: Option<String>,
+    cover_url: Option<String>,
+    custom_cover_url: Option<String>,
 }
 
 struct Catalog {

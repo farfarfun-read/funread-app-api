@@ -493,7 +493,7 @@ impl TextFilter {
                     let next = rule.apply(&text, anchors).map_err(|e| {
                         format!("替换规则「{}」执行失败，请修改或停用。{e}", rule.name)
                     })?;
-                    if next != text {
+                    if next != text && (chapter.is_some() || !next.trim().is_empty()) {
                         effective.push(rule.id);
                         text = next;
                     }
@@ -502,6 +502,11 @@ impl TextFilter {
             Ok((text, effective))
         };
         match conversion {
+            Some((dictionary, _)) if chapter.is_none() => {
+                let units =
+                    dictionary.convert(&text.encode_utf16().collect::<Vec<_>>(), &mut Vec::new());
+                replace(String::from_utf16(&units)?, anchors)
+            }
             Some(data) => convert_then_filter(text, data, anchors, replace),
             None => replace(text, anchors),
         }
@@ -810,7 +815,60 @@ fn title_offset_matches_the_book_prefix_and_keeps_search_positions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use funread_app_core::dictionary::Dictionary;
     use serde_json::{Value, json};
+
+    #[test]
+    fn convert_before_replacements_preserves_surrogates_image_positions_and_bookmarks() -> Result<()>
+    {
+        let db = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        db.db.execute_batch(
+            "INSERT INTO replace_rules(id,name,pattern,replacement,sortOrder,scopeContent,scopeTitle,isEnabled,isRegex)
+             VALUES (1,'去除','广告','',1,1,0,1,0),(2,'保留标题','书','',2,0,1,1,0),
+                    (3,'正文及标题','书','書页',3,1,1,1,0)",
+        )?;
+        let filter = db.text_filter("book", "test", "origin", false, true, None)?;
+        let dict = Dictionary::load("㓆=𠗣\n書=书\n乙太網路=以太网", "").unwrap();
+        let mut changes = Vec::new();
+        let mut anchors = [0, 1, 3, 4, 5, 7, 11, 12];
+        let result = filter.apply(
+            " 广告㓆書😀乙太網路 ".into(),
+            Some("title"),
+            &mut anchors,
+            Some((&dict, &mut changes)),
+        )?;
+        assert_eq!(result, ("𠗣書页😀以太网".into(), vec![1, 3]));
+        assert_eq!(changes, [[1, 2], [9, 9]]);
+        assert_eq!(anchors, [0, 0, 0, 1, 3, 5, 9, 9]);
+        assert_eq!(mapped_offset(&changes, 1, 0), 2);
+        assert_eq!(mapped_offset(&changes, 6, 1), 5);
+        let title = filter.apply("書".into(), None, &mut [], Some((&dict, &mut changes)))?;
+        assert_eq!(title, ("書页".into(), vec![3]));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_converted_word_drops_only_its_length_change() -> Result<()> {
+        let db = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        db.db.execute_batch(
+            "INSERT INTO replace_rules(id,name,pattern,replacement,sortOrder,scopeContent,isEnabled,isRegex)
+             VALUES (1,'修改','𠗣','*',1,1,1,0),(2,'移除','以太网','网络',2,1,1,0)",
+        )?;
+        let filter = db.text_filter("book", "test", "origin", false, true, None)?;
+        let dict = Dictionary::load("㓆=𠗣\n乙太網路=以太网\n𠗣=㓆", "").unwrap();
+        let mut changes = Vec::new();
+        let mut anchors = [0, 1, 2, 6, 8];
+        let result = filter.apply(
+            "㓆甲乙太網路𠗣".into(),
+            Some("title"),
+            &mut anchors,
+            Some((&dict, &mut changes)),
+        )?;
+        assert_eq!(result, ("*甲网络㓆".into(), vec![1, 2]));
+        assert_eq!(changes, [[6, 5]]);
+        assert_eq!(anchors, [0, 1, 2, 4, 6]);
+        Ok(())
+    }
 
     #[test]
     fn trim_before_content_rules_tracks_whitespace_empty_lines_and_crlf() {

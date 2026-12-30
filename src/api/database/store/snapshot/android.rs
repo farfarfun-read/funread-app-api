@@ -1,6 +1,13 @@
 use super::{Result, Snapshot, TABLES, Value};
 use std::collections::{BTreeMap, HashSet};
 
+fn local_origin(origin: &Value) -> bool {
+    origin.is_null()
+        || origin.as_str().is_some_and(|value| {
+            value == "loc_book" || value.starts_with("loc_book::") || value.starts_with("webDav::")
+        })
+}
+
 fn filename(table: &str) -> &str {
     match table {
         "books" => "bookshelf",
@@ -149,22 +156,29 @@ pub(super) fn prepare(
                 if !record.is_object() {
                     return Err(format!("备份记录格式无效 {file}").into());
                 }
-                if table == "books"
-                    && (record["origin"].is_null()
-                        || record["origin"] == "loc_book"
-                        || record["origin"]
-                            .as_str()
-                            .is_some_and(|value| value.starts_with("webDav::")))
-                {
+                if table == "books" && local_origin(&record["origin"]) {
                     if skip("local") {
                         continue;
                     }
                     // Only retain identity and progress. A backup must never select a file to read.
                     let id = serde_json::to_string(&(&record["name"], &record["author"]))?;
+                    let mut kind = 264;
+                    if let Some(config) = record["readConfig"].as_object_mut() {
+                        config.remove("archiveName");
+                    }
+                    if let Some(archive) = record["origin"]
+                        .as_str()
+                        .and_then(|origin| origin.strip_prefix("loc_book::"))
+                        .filter(|name| super::super::local::valid_archive_name(name))
+                        && (record["readConfig"].is_null() || record["readConfig"].is_object())
+                    {
+                        record["readConfig"]["archiveName"] = Value::from(archive);
+                        kind |= 512;
+                    }
                     record["bookUrl"] = Value::String(format!("pending-local:{id}"));
                     record["origin"] = Value::from("loc_book");
                     record["tocUrl"] = Value::from("");
-                    record["type"] = Value::from(264);
+                    record["type"] = Value::from(kind);
                     pending += 1;
                 }
                 rows.push(
@@ -210,6 +224,52 @@ pub(super) fn prepare(
 }
 
 #[test]
+fn android_archives_keep_safe_names_and_progress_without_private_locations() -> Result<()> {
+    let names = HashSet::from(["bookshelf.json".to_string()]);
+    let archive = serde_json::to_vec(&serde_json::json!([{
+        "origin": "loc_book::春.ZIP", "originName": "河.txt", "bookUrl": "/private/data",
+        "name": "河", "durChapterIndex": 2, "durChapterPos": 14, "readConfig": {"splitLongChapter":false}
+    }, {
+        "origin": "loc_book::../private.7z", "originName": "山.txt", "bookUrl": "/private/books",
+        "name": "山", "tocUrl": "content://private", "readConfig":{"archiveName":"../private.7z"}
+    }, {
+        "origin": "loc_book::湖.rar", "originName": "湖.txt", "name": "湖"
+    }]))?;
+    let snapshot = prepare(&names, |_| Ok(archive.clone()), &[])?;
+    assert_eq!(snapshot.android_pending, Some(3));
+    let books = &snapshot.data["books"];
+    let field =
+        |row: usize, key| super::index(&books[0], key).map(|index| books[row][index].clone());
+    for row in 1..=3 {
+        assert_eq!(field(row, "origin")?, "loc_book");
+        assert_eq!(field(row, "type")?, if row == 2 { 264 } else { 264 | 512 });
+        assert!(
+            field(row, "bookUrl")?
+                .as_str()
+                .unwrap()
+                .starts_with("pending-local:")
+        );
+    }
+    assert_eq!(field(1, "durChapterIndex")?, 2);
+    assert_eq!(field(1, "durChapterPos")?, 14);
+    assert_eq!(
+        serde_json::from_str::<Value>(field(1, "readConfig")?.as_str().unwrap())?,
+        serde_json::json!({"archiveName":"春.ZIP","splitLongChapter":false})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(field(3, "readConfig")?.as_str().unwrap())?,
+        serde_json::json!({"archiveName":"湖.rar"})
+    );
+    let text = serde_json::to_vec(books)?;
+    assert!(!std::str::from_utf8(&text)?.contains("private"));
+    assert_eq!(export("books", &text)?.1, b"[]");
+    let skipped = prepare(&names, |_| Ok(archive.clone()), &["local".into()])?;
+    assert_eq!(skipped.android_pending, Some(0));
+    assert_eq!(skipped.data["books"].len(), 1);
+    Ok(())
+}
+
+#[test]
 fn remote_backup_never_uses_the_archived_address_or_file_as_a_live_source() -> Result<()> {
     let names = HashSet::from(["bookshelf.json".to_string()]);
     let archive = serde_json::to_vec(&serde_json::json!([{
@@ -241,7 +301,7 @@ pub(super) fn export(table: &'static str, bytes: &[u8]) -> Result<(&'static str,
     for row in rows.iter().skip(1) {
         if table == "books" {
             let origin = &row[super::index(columns, "origin")?];
-            if origin == "loc_book" || origin.as_str().is_some_and(|v| v.starts_with("webDav::")) {
+            if local_origin(origin) {
                 continue;
             }
         }

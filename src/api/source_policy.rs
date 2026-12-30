@@ -13,6 +13,7 @@ enum RequestKind {
     Script,
     Speech,
     Audio,
+    Book,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +39,10 @@ enum Policy {
     RegexRows {
         rule: String,
         text: String,
+    },
+    RegexFilter {
+        pattern: String,
+        values: Vec<String>,
     },
     Replace {
         pattern: String,
@@ -219,6 +224,24 @@ fn regex_rows(rule: &str, mut text: String) -> Result<Value, &'static str> {
 fn plan(policy: Policy) -> Result<Value, &'static str> {
     Ok(match policy {
         Policy::RegexRows { rule, text } => return regex_rows(&rule, text),
+        Policy::RegexFilter { pattern, values } => {
+            let invalid = "选择器正则表达式无效或过于复杂";
+            if values.len() > 100_000 || values.iter().map(String::len).sum::<usize>() > 16 << 20 {
+                return Err("选择器内容过长或结果过多");
+            }
+            let start = Instant::now();
+            let rule = rules::bounded_regex(&pattern).map_err(|_| invalid)?;
+            let mut indexes = Vec::new();
+            for (index, text) in values.iter().enumerate() {
+                if rule.is_match(text).map_err(|_| invalid)? {
+                    indexes.push(index);
+                }
+                if start.elapsed().as_secs() >= 3 {
+                    return Err(invalid);
+                }
+            }
+            json!({"indexes":indexes})
+        }
         Policy::Replace {
             pattern,
             replacement,
@@ -350,7 +373,8 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
             let method = method.to_ascii_uppercase();
             match method.as_str() {
                 "GET" => {}
-                "POST" if kind != RequestKind::Script => {}
+                "HEAD" if kind == RequestKind::Book => {}
+                "POST" if !matches!(kind, RequestKind::Script | RequestKind::Book) => {}
                 _ => return Err("请求方法不支持"),
             }
             let mut safe = BTreeMap::new();
@@ -368,7 +392,8 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
             }
             let (seconds, mib) = match kind {
                 RequestKind::Script => (35, 4),
-                RequestKind::Audio => (900, 512),
+                RequestKind::Book if method == "HEAD" => (12, 0),
+                RequestKind::Audio | RequestKind::Book => (900, 512),
                 _ => (35, 16),
             };
             json!({"method": method, "headers":safe, "maxRequests":6,
@@ -462,6 +487,20 @@ mod tests {
 
     fn apply(value: Value) -> Value {
         serde_json::from_str(&decide(value.to_string().as_bytes()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn selector_regex_finds_substrings_in_separate_fields_with_a_single_bounded_pattern() {
+        let filter = |pattern: &str| {
+            apply(
+                json!({"action":"regexFilter","pattern":pattern,"values":["小雪","起始","雪","雪山",""]}),
+            )
+        };
+        assert_eq!(filter("雪")["indexes"], json!([0, 2, 3]));
+        assert_eq!(filter("^雪(?!山)")["indexes"], json!([2]));
+        assert_eq!(filter("^$")["indexes"], json!([4]));
+        assert!(filter("(")["error"].is_string());
+        assert!(filter(&"x".repeat(8193))["error"].is_string());
     }
 
     #[test]
@@ -609,6 +648,10 @@ mod tests {
         assert_eq!(plan["limit"], 16 << 20);
         assert_eq!(request("script", "GET", "ok")["session"], false);
         assert_eq!(request("audio", "GET", "ok")["limit"], 512 << 20);
+        assert_eq!(request("book", "GET", "ok")["limit"], 512 << 20);
+        assert_eq!(request("book", "HEAD", "ok")["limit"], 0);
+        assert!(request("book", "POST", "ok")["error"].is_string());
+        assert!(request("document", "HEAD", "ok")["error"].is_string());
         assert!(request("speech", "DELETE", "ok")["error"].is_string());
         assert!(request("script", "POST", "ok")["error"].is_string());
         assert!(request("document", "GET", "a\r\nb")["error"].is_string());

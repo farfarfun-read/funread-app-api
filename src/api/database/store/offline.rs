@@ -314,8 +314,21 @@ impl Store {
         index: i32,
         key: &str,
     ) -> Result<Option<super::local::ChapterPage>> {
+        Ok(self
+            .cached_chapter_with_edit(url, index, key)?
+            .map(|(page, _)| page))
+    }
+
+    // Read the edit marker and chapter in the same snapshot. Export must
+    // distinguish user-entered literal entity text from old network responses.
+    pub(crate) fn cached_chapter_with_edit(
+        &self,
+        url: &str,
+        index: i32,
+        key: &str,
+    ) -> Result<Option<(super::local::ChapterPage, bool)>> {
         if let Some(text) = self.chapter_edit(url, index, key)? {
-            return Ok(Some((text, Vec::new(), Vec::new())));
+            return Ok(Some(((text, Vec::new(), Vec::new()), true)));
         }
         let row = self
             .db
@@ -335,7 +348,7 @@ impl Store {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
-        Ok(Some((text, urls, anchors)))
+        Ok(Some(((text, urls, anchors), false)))
     }
 
     pub(crate) fn export_media(

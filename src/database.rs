@@ -186,6 +186,49 @@ fn export_ordered<T: Sync, U: Send>(
     })
 }
 
+// Match normalizeOnlineSpaces in the reader without decoding arbitrary HTML.
+// Run after illustrations() has consumed the stored UTF-16 image positions.
+fn cached_online_spaces(body: String) -> String {
+    if !body.contains(['&', '\u{a0}']) {
+        return body;
+    }
+    static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let token = r"(?:\x{a0}|&(?:amp;)?(?:nbsp|#0*160|#x0*a0);)";
+        regex::Regex::new(&format!(r"(?i){token}(?:[ \t　]*{token})*")).unwrap()
+    });
+    let mut output = String::new();
+    let mut from = 0;
+    for span in SPACES.find_iter(&body) {
+        let value = span.as_str();
+        if value.is_ascii()
+            && !value[1..].contains('&')
+            && matches!(
+                (
+                    body[..span.start()].chars().next_back(),
+                    body[span.end()..].chars().next()
+                ),
+                (Some('`'), Some('`'))
+                    | (Some('"'), Some('"'))
+                    | (Some('\''), Some('\''))
+                    | (Some('“'), Some('”'))
+                    | (Some('‘'), Some('’'))
+                    | (Some('「'), Some('」'))
+                    | (Some('『'), Some('』'))
+            )
+        {
+            continue;
+        }
+        output.push_str(&body[from..span.start()]);
+        output.push(' ');
+        from = span.end();
+    }
+    if from == 0 {
+        return body;
+    }
+    output.push_str(&body[from..]);
+    output
+}
+
 fn export_text(id: i64, input: &str) -> Result<String> {
     use crate::api::{epub, progress};
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -235,6 +278,8 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         default_replace: Option<bool>,
         #[serde(default)]
         text_layout: Option<[String; 3]>,
+        #[serde(default)]
+        converter: u8,
     }
     struct Chapter {
         display: String,
@@ -245,6 +290,13 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         volume: bool,
     }
     let task: Export = serde_json::from_str(input)?;
+    let dictionary = match task.converter {
+        0 => None,
+        1 | 2 => {
+            Some(crate::api::chinese::dictionary(task.converter == 2).ok_or("简繁词典未加载")?)
+        }
+        _ => return Err("不支持的简繁转换模式".into()),
+    };
     if task.entries.is_empty() {
         return Err("请选择章节".into());
     }
@@ -369,6 +421,7 @@ fn export_text(id: i64, input: &str) -> Result<String> {
     let local = task.origin == "loc_book";
     let prepare = |(index, key, title, volume): &(i32, String, String, bool)| -> Result<Chapter> {
         let mut media = None;
+        let mut cached_online = false;
         let (body, links, anchors) = if *volume && !local {
             Default::default()
         } else if local {
@@ -382,9 +435,10 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         } else {
             let stores = committed(id)?;
             let db = stores.get(&id).ok_or("书库已关闭")?;
-            let page = db
-                .cached_chapter(&task.url, *index, key)?
+            let (page, edited) = db
+                .cached_chapter_with_edit(&task.url, *index, key)?
                 .ok_or("请先完成章节缓存")?;
+            cached_online = !edited;
             if (task.epub || task.pictures) && !page.1.is_empty() {
                 media = db.export_media(&task.url, key, page.1.len())?;
             }
@@ -417,7 +471,13 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         } else {
             (body, Vec::new())
         };
-        let display = filter.apply(title.clone(), None, &mut [], None)?.0;
+        let body = if cached_online {
+            cached_online_spaces(body)
+        } else {
+            body
+        };
+        let heading = title.replace(['\r', '\n'], "");
+        let display = filter.apply(heading.clone(), None, &mut [], None)?.0;
         let offset = Store::title_offset(&body, &task.title, title, &display).or_else(|| {
             (body.trim() == title || body.trim() == display).then(|| body.encode_utf16().count())
         });
@@ -432,6 +492,14 @@ fn export_text(id: i64, input: &str) -> Result<String> {
             body
         };
         let body = filter.apply(body, Some(title), &mut [], None)?.0;
+        // Android disables conversion for exported prose, but not for its heading.
+        let display = if let Some(dictionary) = &dictionary {
+            filter
+                .apply(heading, None, &mut [], Some((dictionary, &mut Vec::new())))?
+                .0
+        } else {
+            display
+        };
         Ok(Chapter {
             display,
             body,
@@ -610,7 +678,11 @@ pub(crate) fn library(input: &[u8]) -> String {
                 if let Some((key, display)) = heading {
                     let display = match display {
                         Some(value) => value,
-                        None => filter.apply(chapter.clone(), None, &mut [], None)?.0,
+                        None => {
+                            filter
+                                .apply(chapter.replace(['\r', '\n'], ""), None, &mut [], None)?
+                                .0
+                        }
                     };
                     let mut changes = Vec::new();
                     let (text, effective, mut offset) = Store::filter_chapter(
@@ -913,6 +985,15 @@ unsafe extern "C" fn funread_test_store(id: i64, input: *const std::ffi::c_char)
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn cached_export_clears_spacing_but_preserves_quotes_and_other_entities() {
+        let text = "😀&nbsp;&nbsp;甲&#160;&#xa0;乙\n&amp;nbsp;\n\u{a0}丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙";
+        assert_eq!(
+            cached_online_spaces(text.to_owned()),
+            "😀 甲 乙\n \n 丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙"
+        );
+    }
 
     #[test]
     fn parallel_export_preserves_order_and_stops_on_read_or_write_errors() -> Result<()> {

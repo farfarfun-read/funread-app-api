@@ -158,7 +158,7 @@ impl Store {
         Ok(format!("[{},[]]", std::str::from_utf8(&data)?))
     }
 
-    fn source_variable(&self, url: &str) -> Result<String> {
+    pub(super) fn source_variable(&self, url: &str) -> Result<String> {
         Ok(self
             .db
             .query_row(

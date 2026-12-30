@@ -189,22 +189,28 @@ impl Store {
             i64,
         ) = serde_json::from_slice(input)?;
         let url = &book.book_url;
-        if entries.is_empty()
-            || book.name.trim().is_empty()
-            || url.is_empty()
-            || book.origin == "loc_book"
-        {
+        if book.name.trim().is_empty() || url.is_empty() || book.origin == "loc_book" {
             return Err("书名、书籍地址或目录无效".into());
         }
         let (origin_name, source_type): (String, i32) = self.db.query_row(
             "SELECT bookSourceName,bookSourceType FROM book_sources WHERE bookSourceUrl=? AND lastUpdateTime=? AND enabled=1",
             (&book.origin,source_time), |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let kind = match source_type {
-            0 => 8,
-            1 => 32,
-            2 => 64,
-            _ => return Err("该书源提供文件下载，请使用本地导入".into()),
-        };
+        // A URL or list import can put a file source on the shelf before the user picks
+        // a file. It has no chapters and can never replace an existing book or preview.
+        let file = source_type == 3;
+        if file {
+            if action != "onlineBook"
+                || !previous.is_null()
+                || !entries.is_empty()
+                || !book.toc_url.is_empty()
+                || book.variable.is_some()
+            {
+                return Err("文件书源只能先保存书籍资料".into());
+            }
+        } else if !(0..=2).contains(&source_type) || entries.is_empty() {
+            return Err("书源类型或目录无效".into());
+        }
+        let kind = books::source_type(source_type, false);
         if action == "previewOnline" && !previous.is_null() {
             return Err("试读不能覆盖已有书籍".into());
         }
@@ -387,11 +393,11 @@ impl Store {
                 return Err("无效的书籍变量".into());
             }
             self.db.execute("INSERT INTO books(bookUrl,tocUrl,origin,originName,name,author,intro,coverUrl,type,totalChapterNum,
-                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable,customCoverUrl,readConfig)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19)",
+                durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable,customCoverUrl,readConfig,canUpdate)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19,?20)",
                 params![url,book.toc_url,book.origin,origin_name,book.name,book.author,book.intro,book.cover_url,kind,entries.len(),
-                    entries[0].title,entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count,
-                    book.variable,book.custom_cover_url,book.reverse_toc.then_some(r#"{"reverseToc":true}"#)])?;
+                    entries.first().map(|c|&c.title),entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count,
+                    book.variable,book.custom_cover_url,book.reverse_toc.then_some(r#"{"reverseToc":true}"#), !file])?;
         }
         let mut insert = self.db.prepare_cached(
             "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,tag,wordCount,variable) VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;

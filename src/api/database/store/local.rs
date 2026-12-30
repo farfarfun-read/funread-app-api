@@ -785,6 +785,13 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+pub(super) fn valid_archive_name(name: &str) -> bool {
+    name.len() <= 2048
+        && !name.contains(['/', '\\'])
+        && !name.contains(char::is_control)
+        && matches!(extension(Path::new(name)).as_str(), "zip" | "7z" | "rar")
+}
+
 fn epub_part(page: &str, start: &str, stop: &str, tags: i64) -> Result<String> {
     let Ok(doc) = roxmltree::Document::parse_with_options(
         page,
@@ -1120,11 +1127,7 @@ impl Store {
                     .any(|v| v.len() > 4096 || v.contains(char::is_control))
         }) || options.charset.as_ref().is_some_and(|name| name.len() > 64)
             || options.archive_name.as_ref().is_some_and(|name| {
-                previous.is_some()
-                    || name.len() > 2048
-                    || name.contains(['/', '\\'])
-                    || name.contains(char::is_control)
-                    || !matches!(extension(Path::new(name)).as_str(), "zip" | "7z" | "rar")
+                (previous.is_some() && options.web_file.is_none()) || !valid_archive_name(name)
             })
             || (previous.is_some() && !options.groups.is_empty())
             || (options.remote_revision.is_some()
@@ -1135,12 +1138,57 @@ impl Store {
         {
             return Err("书名、编码或导入分组无效".into());
         }
-        let dir = Directory::read(Path::new(&url), &filename, patterns, pages, &options)?;
+        let mut dir = Directory::read(Path::new(&url), &filename, patterns, pages, &options)?;
+        if let Some(web) = &options.web_file {
+            if previous.is_some() != web.saved_revision.is_some()
+                || options.remote_revision.is_some()
+                || filename.contains(['/', '\\'])
+                || filename.contains(char::is_control)
+                || web.name.trim().is_empty()
+                || [&web.name, &web.author]
+                    .iter()
+                    .any(|s| s.len() > 4096 || s.contains(char::is_control))
+                || web.intro.as_ref().is_some_and(|s| s.len() > 1 << 20)
+                || [&web.cover_url, &web.custom_cover_url]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| {
+                        s.len() > 8192
+                            || s.contains(char::is_control)
+                            || !(s.is_empty()
+                                || s == "use_default_cover"
+                                || s.starts_with("https://")
+                                || s.starts_with("http://"))
+                    })
+            {
+                return Err("在线书籍资料无效".into());
+            }
+            dir.title.clone_from(&web.name);
+            if !web.author.trim().is_empty() {
+                dir.author.clone_from(&web.author);
+            }
+            if let Some(intro) = &web.intro
+                && !intro.trim().is_empty()
+            {
+                dir.description.clone_from(intro);
+            }
+        }
         Ok(move |store: &mut Store| {
             store.import_target(&url)?;
             store.begin()?;
             let write = || -> Result<()> {
                 let db = &store.db;
+                if let Some(web) = &options.web_file
+                    && (!db
+                        .prepare_cached(
+                            "SELECT 1 FROM book_sources WHERE bookSourceUrl=? AND lastUpdateTime=?
+                         AND enabled=1 AND bookSourceType=3",
+                        )?
+                        .exists((&web.origin, web.revision))?
+                        || store.source_variable(&web.origin)? != web.source_variable)
+                {
+                    return Err("书源已变更，请刷新后重试".into());
+                }
                 if let Some([old, name, author]) = &previous {
                     let root = Path::new(db.path().ok_or("书库已关闭")?)
                         .parent()
@@ -1173,10 +1221,16 @@ impl Store {
                     } else if Path::new(old).starts_with(root) || store.managed(old).is_ok() {
                         return Err("不能替换已导入的本地文件".into());
                     }
+                    // Preserve progress, bookmarks and groups when a saved file source is
+                    // resolved. Never attach to a normal online book or discard chapters.
+                    let web = options.web_file.as_ref();
                     let (saved,title):(usize,Option<String>) = db.query_row(
-                        "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=? AND name=? AND author=?
-                         AND (origin='loc_book' OR (? AND origin GLOB 'webDav::*'))",
-                        params![old,name,author,options.remote_revision.is_some()], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                        "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=?1 AND name=?2 AND author=?3
+                         AND ((?5 IS NULL AND (origin='loc_book' OR (?4 AND origin GLOB 'webDav::*')))
+                          OR (origin=?5 AND lastCheckTime=?6 AND (type & 1024)=0 AND (type=3 OR (type & 488) IN (128,136))
+                              AND NOT EXISTS(SELECT 1 FROM chapters WHERE bookUrl=?1)))",
+                        params![old,name,author,options.remote_revision.is_some(),web.map(|w| &w.origin),
+                            web.and_then(|w| w.saved_revision)], |r| Ok((r.get(0)?,r.get(1)?)))?;
                     let locate = |index: usize, title: Option<&str>| -> Result<usize> {
                         if let Some(title) = title.filter(|v| !v.trim().is_empty())
                             && let Some((i, _)) = dir
@@ -1212,8 +1266,13 @@ impl Store {
                         )?;
                     }
                     db.execute("DELETE FROM chapters WHERE bookUrl=?", [old])?;
-                    db.execute("UPDATE books SET bookUrl=?,originName=?,origin='loc_book',type=264,totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=? WHERE bookUrl=?",
+                    db.execute("UPDATE books SET bookUrl=?,originName=?,origin='loc_book',type=264 | (type & 512),totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=? WHERE bookUrl=?",
                         params![url,filename,dir.chapters.len(),position,dir.chapters[position].title,dir.chapters.last().map(|r|&r.title),now,old])?;
+                    if let Some(web) = web {
+                        db.execute("UPDATE books SET canUpdate=0,tocUrl='',variable=NULL,
+                            intro=coalesce(nullif(?,''),intro),coverUrl=coalesce(nullif(?,''),coverUrl) WHERE bookUrl=?",
+                            params![dir.description,web.cover_url,url])?;
+                    }
                 } else {
                     if db.query_row(
                         &store.catalog.queries["Book.hasByNameAndAuthor"],
@@ -1227,15 +1286,18 @@ impl Store {
                     store.confirm_groups(mask, &options.groups)?;
                     db.execute(
                     "INSERT INTO books(bookUrl,originName,name,author,intro,type,totalChapterNum,durChapterTitle,latestChapterTitle,
-                     latestChapterTime,lastCheckTime,durChapterTime,canUpdate,[order],[group]) VALUES(?1,?2,?3,?4,?5,264,?6,?7,?8,?9,?9,?9,0,?10,?11)",
+                     latestChapterTime,lastCheckTime,durChapterTime,canUpdate,[order],[group],coverUrl,customCoverUrl)
+                     VALUES(?1,?2,?3,?4,?5,264,?6,?7,?8,?9,?9,?9,0,?10,?11,?12,?13)",
                     params![url,filename,dir.title,dir.author,dir.description,dir.chapters.len(),
-                        dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order,mask])?;
-                    if let Some(archive) = &options.archive_name {
-                        db.execute(
-                            "UPDATE books SET readConfig=json_object('archiveName',?) WHERE bookUrl=?",
-                            (archive, &url),
-                        )?;
-                    }
+                        dir.chapters.first().map(|r|&r.title),dir.chapters.last().map(|r|&r.title),now,order,mask,
+                        options.web_file.as_ref().and_then(|w| w.cover_url.as_deref()),
+                        options.web_file.as_ref().and_then(|w| w.custom_cover_url.as_deref())])?;
+                }
+                if let Some(archive) = &options.archive_name {
+                    db.execute(
+                        "UPDATE books SET type=type | 512,readConfig=json_set(coalesce(nullif(readConfig,''),'{}'),'$.archiveName',?) WHERE bookUrl=?",
+                        (archive, &url),
+                    )?;
                 }
                 if let Some(charset) = dir.charset {
                     db.execute(
@@ -2201,6 +2263,133 @@ fn import_options_apply_charset_and_group_snapshot_atomically() -> Result<()> {
     assert!(store.db.prepare("SELECT 1 FROM books WHERE name='山中' AND author='乙' AND originName='乙-山中.txt' AND charset='GBK' AND [group]=?")?.exists([i64::MIN | 1])?);
     Ok(())
 }
+#[test]
+fn web_file_import_checks_source_before_merging_display_fields() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let setup = serde_json::json!([false, false, 11, [{
+        "bookSourceUrl":"s", "bookSourceName":"下载", "bookSourceType":3,
+    }]]);
+    store.application("importSources", &serde_json::to_vec(&setup)?)?;
+    let prepare = |file: &str, revision: i64| {
+        let path = root.path().join("books").join(file).join("book.txt");
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "春天的故事")?;
+        let options = serde_json::from_value(serde_json::json!({
+            "webFile":{"origin":"s","revision":revision,"sourceVariable":"变量",
+            "name":"雪山","author":"","intro":"网络简介","coverUrl":"https://site/cover.png",
+            "customCoverUrl":"use_default_cover"}
+        }))?;
+        Store::prepare_import(
+            path.to_str().unwrap().into(),
+            "原名 作者：甲.txt".into(),
+            15,
+            &[],
+            None,
+            None,
+            options,
+        )
+    };
+    assert!(prepare("a", 11)?(&mut store).is_err());
+    store.application("saveVariable", &serde_json::to_vec(&("s", "", "变量"))?)?;
+    assert!(prepare("b", 10)?(&mut store).is_err());
+    let commit = prepare("c", 11)?;
+    store.db.execute("UPDATE book_sources SET enabled=0", [])?;
+    assert!(commit(&mut store).is_err());
+    assert!(!store.db.prepare("SELECT 1 FROM books")?.exists([])?);
+    store.db.execute("UPDATE book_sources SET enabled=1", [])?;
+    prepare("d", 11)?(&mut store)?;
+    assert!(prepare("e", 11)?(&mut store).is_err());
+    assert!(
+        store
+            .db
+            .prepare(
+                "SELECT 1 FROM books WHERE name='雪山' AND author='甲' AND intro='网络简介'
+         AND coverUrl='https://site/cover.png' AND customCoverUrl='use_default_cover'
+         AND type=264 AND origin='loc_book' AND canUpdate=0 AND variable IS NULL"
+            )?
+            .exists([])?
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM chapters", [], |r| r.get::<_, i32>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn saved_file_source_resolves_once_without_replacing_any_other_book() -> Result<()> {
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let setup = json!([false,false,11,[{"bookSourceUrl":"s","bookSourceName":"下载","bookSourceType":3},
+                                    {"bookSourceUrl":"web","bookSourceName":"普通","bookSourceType":0}]]);
+    store.application("importSources", &serde_json::to_vec(&setup)?)?;
+    let mut args = json!([{"origin":"s","name":"云","author":"甲","bookUrl":"detail","tocUrl":""}, [],11,null,12]);
+    for action in ["previewOnline", "switchOnline", "autoRefresh"] {
+        assert!(
+            store
+                .online_book(action, &serde_json::to_vec(&args)?)
+                .is_err()
+        );
+    }
+    args[0]["origin"] = json!("web");
+    assert!(
+        store
+            .online_book("onlineBook", &serde_json::to_vec(&args)?)
+            .is_err()
+    );
+    args[0]["origin"] = json!("s");
+    assert_eq!(
+        store.online_book("onlineBook", &serde_json::to_vec(&args)?)?,
+        0
+    );
+    assert!(store.db.prepare("SELECT 1 FROM books WHERE type=136 AND canUpdate=0 AND totalChapterNum=0 AND variable IS NULL")?.exists([])?);
+    let path = root.path().join("books").join("web").join("book.txt");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, "云开雾散")?;
+    let prepare = |revision: i64| {
+        let options = serde_json::from_value(json!({
+            "archiveName":"云.zip",
+            "webFile":{"origin":"s","revision":11,"savedRevision":revision,"sourceVariable":"",
+            "name":"云","author":"甲","intro":"介绍"}
+        }))?;
+        Store::prepare_import(
+            path.to_str().unwrap().into(),
+            "云.txt".into(),
+            15,
+            &[],
+            None,
+            Some(["detail".into(), "云".into(), "甲".into()]),
+            options,
+        )
+    };
+    assert!(prepare(10)?(&mut store).is_err());
+    let stale = prepare(12)?;
+    store.db.execute("UPDATE books SET type=8", [])?;
+    assert!(stale(&mut store).is_err());
+    store.db.execute(r#"UPDATE books SET type=128,[group]=1,durChapterPos=2,readConfig='{"splitLongChapter":false}'"#,[])?;
+    let second = prepare(12)?;
+    prepare(12)?(&mut store)?;
+    assert!(second(&mut store).is_err());
+    assert!(store.db.prepare("SELECT 1 FROM books WHERE origin='loc_book' AND name='云' AND author='甲' AND
+        [group]=1 AND durChapterPos=2 AND intro='介绍' AND totalChapterNum=1 AND type=776 AND
+        json_extract(readConfig,'$.archiveName')='云.zip' AND json_extract(readConfig,'$.splitLongChapter')=0")?.exists([])?);
+    Ok(())
+}
+
 #[test]
 fn remote_reimport_rechecks_revision_and_preserves_progress_marks_and_edits() -> Result<()> {
     let root = tempfile::tempdir()?;
