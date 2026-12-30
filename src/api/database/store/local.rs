@@ -451,10 +451,8 @@ impl Directory {
             OriginalText::open(path, encoding, gb2312)?,
         )?;
         dir.charset = Some(charset.unwrap_or(encoding.name()).to_owned());
-        // Keep original TXT bytes for future charset changes, even after a failed transaction.
-        if extension(path) != "txt" {
-            temp.persist(path)?;
-        } else if encoding != encoding_rs::UTF_8 || bom.is_some() {
+        // Keep the original bytes for later charset changes, including Markdown.
+        if encoding != encoding_rs::UTF_8 || bom.is_some() {
             let href = format!(
                 "charset:{}",
                 if gb2312 { "GB2312" } else { encoding.name() }
@@ -1526,27 +1524,17 @@ impl Store {
                 } else {
                     vec![rule.to_owned()]
                 };
-                if kind == "txt" {
-                    let (dir, copy) = Directory::stage_text(
-                        path,
-                        &patterns,
-                        charset.as_deref().filter(|s| !s.is_empty()),
-                        !rule.is_empty(),
-                        split,
-                    )?;
-                    decoded = copy;
-                    dir
-                } else {
-                    // Markdown was converted to UTF-8 once at import.
-                    Directory::text_chapters(
-                        File::open(path)?,
-                        &patterns,
-                        &mut [],
-                        !rule.is_empty(),
-                        split,
-                        None,
-                    )?
-                }
+                // Older Markdown imports replaced the source with UTF-8 but kept the old label.
+                let raw = kind == "txt" || old.iter().any(|(_, c)| c.href.starts_with("charset:"));
+                let (dir, copy) = Directory::stage_text(
+                    path,
+                    &patterns,
+                    charset.as_deref().filter(|s| raw && !s.is_empty()),
+                    !rule.is_empty(),
+                    split,
+                )?;
+                decoded = copy;
+                dir
             }
             _ => Directory::read(path, &filename, &[], pages, &ImportOptions::default())?,
         };
@@ -1692,7 +1680,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             (url, key, rule)
-        } else if action == "refreshText" {
+        } else if action == "refreshText" || change_charset {
             let Request(url, key, rule, count) = serde_json::from_slice(input)?;
             pages = count;
             (url, key, rule)
@@ -1702,10 +1690,29 @@ impl Store {
         self.managed(&url)?;
         let path = Path::new(&url);
         let format = extension(path);
-        if action == "refreshText" {
-            if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
-                return Err("文件不在本地书库中".into());
+        if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+            return Err("文件不在本地书库中".into());
+        }
+        if change_charset {
+            if value.len() > 64
+                || value.contains(char::is_control)
+                || (value != "Unicode"
+                    && Encoding::for_label_no_replacement(value.as_bytes()).is_none())
+            {
+                return Err("未知文本编码".into());
             }
+            // Android reloads the directory, but only plain text uses the book's charset.
+            if !matches!(format.as_str(), "txt" | "md") {
+                let rule: String = self.db.query_row(
+                    "UPDATE books SET charset=? WHERE bookUrl=? AND origin='loc_book'
+                     RETURNING coalesce(tocUrl,'')",
+                    (&value, &url),
+                    |row| row.get(0),
+                )?;
+                return self.refresh_local(&url, &key, &rule, pages);
+            }
+        }
+        if action == "refreshText" {
             let modified: i64 = path
                 .metadata()?
                 .modified()?
@@ -1734,7 +1741,7 @@ impl Store {
                 _ => return Err("此格式不支持刷新目录".into()),
             }
         }
-        if (format != "txt" && action != "refreshText")
+        if (format != "txt" && action != "refreshText" && !change_charset)
             || (value.is_empty() && !matches!(action, "splitLongChapter" | "refreshText"))
             || value.len() > 8192
         {
@@ -1989,7 +1996,7 @@ impl Store {
         };
         Ok(move || {
             let path = Path::new(&url);
-            let source = if extension(path) == "txt" {
+            let source = if matches!(extension(path).as_str(), "txt" | "md") {
                 text_path(path, &href)?
             } else {
                 path.to_owned()
@@ -2130,6 +2137,15 @@ fn epub_refresh_relinks_reversed_chapters_and_rolls_back_unmatched_entries() -> 
         )?)
     };
     store.application("refreshText", &refresh(&key)?)?;
+    let charset = |label: &str| serde_json::to_vec(&(url, &key, label));
+    let bytes = fs::read(&path)?;
+    store.application("changeCharset", &charset("GBK")?)?;
+    assert_eq!(fs::read(&path)?, bytes);
+    assert!(
+        store
+            .application("changeCharset", &charset("invalid")?)
+            .is_err()
+    );
     assert_eq!(state(&store)?, ("自定书名".into(), 1, 3, 0, 2, "ba".into()));
     write("axby")?;
     for stale in ["", "stale"] {
@@ -2171,6 +2187,17 @@ fn epub_refresh_relinks_reversed_chapters_and_rolls_back_unmatched_entries() -> 
     )?;
     write("axbcyd")?;
     assert!(store.application("refreshText", &refresh(&key)?).is_err());
+    assert!(
+        store
+            .application("changeCharset", &charset("UTF-8")?)
+            .is_err()
+    );
+    assert!(
+        store
+            .db
+            .prepare("SELECT 1 FROM books WHERE charset='GBK'")?
+            .exists([])?
+    );
     assert_eq!(
         store.chapter_file(url.into(), 2, &key, false)?()?.0,
         "手写正文"
@@ -2371,19 +2398,25 @@ fn gb2312_import_preserves_its_own_punctuation_and_rejects_extensions() -> Resul
 
 #[test]
 fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> Result<()> {
+    check_text_charset("txt")?;
+    check_text_charset("md")
+}
+
+#[cfg(test)]
+fn check_text_charset(ext: &str) -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("funread.db");
     let mut store = Store::open(db.to_str().unwrap(), true, "zh_CN", str::cmp)?;
     let dir = root.path().join("books/document");
     fs::create_dir_all(&dir)?;
-    let path = dir.join("book.txt");
+    let path = dir.join(format!("book.{ext}"));
     let url = path.to_str().unwrap();
     let text = "第一章 雨\n清晨的小路。\n第二章 风\n回家。";
     let bytes = encoding_rs::GBK.encode(text).0;
     fs::write(&path, &bytes)?;
     Store::prepare_import(
         url.into(),
-        "雨.txt".into(),
+        format!("雨.{ext}"),
         1,
         &[],
         None,
@@ -2391,6 +2424,7 @@ fn charset_change_preserves_raw_bytes_and_rollback_keeps_readable_chapters() -> 
         ImportOptions::default(),
     )?(&mut store)?;
     let args = serde_json::to_vec(&(url, format!("{url}#0"), "GBK"))?;
+    assert_eq!(fs::read(&path)?, bytes.as_ref());
     store.application("changeCharset", &args)?;
     let key: String = store
         .db
