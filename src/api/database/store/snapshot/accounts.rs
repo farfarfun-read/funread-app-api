@@ -160,12 +160,18 @@ impl Store {
                 && !cipher.is_empty()
             {
                 let root = field("web_dav_url")
+                    .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .unwrap_or("https://dav.jianguoyun.com/dav/");
-                let dir = field("webDavDir").unwrap_or("funread").trim_matches('/');
+                let dir = field("webDavDir")
+                    .unwrap_or("funread")
+                    .trim()
+                    .trim_matches('/');
                 let address = format!("{}/{}", root.trim_end_matches('/'), dir);
                 let secret = decrypt(cipher, password).ok_or(invalid)?;
-                accounts.push(serde_json::json!(["原版 WebDAV", address, user, secret]));
+                // Retain the directory for clients that display and edit the two fields separately.
+                accounts.push(serde_json::json!(["原版 WebDAV", address, user, secret,
+                    {"url":root,"folder":dir}]));
             }
         }
         Ok(serde_json::to_string(&(accounts, Vec::<String>::new()))?)
@@ -235,7 +241,8 @@ fn android_v2_account_restore_checks_password_and_tag() -> Result<()> {
             "原版 WebDAV",
             "https://dav.jianguoyun.com/dav/funread",
             "user",
-            "demo"
+            "demo",
+            {"url":"https://dav.jianguoyun.com/dav/","folder":"funread"}
         ])
     );
     payload[30] ^= 1;
@@ -322,7 +329,8 @@ fn protected_android_export_requires_consent_and_round_trips_saved_accounts() ->
                     "原版 WebDAV",
                     "https://a.test/目录",
                     "同步&甲",
-                    "only-for-sync"
+                    "only-for-sync",
+                    {"url":"https://a.test/","folder":"目录"}
                 ]
             ])
         );

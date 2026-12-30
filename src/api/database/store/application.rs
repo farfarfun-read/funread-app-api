@@ -173,7 +173,7 @@ impl Store {
     fn change(&self, action: &str, input: &[u8]) -> Result<Vec<u8>> {
         let queries = &self.catalog.queries;
         let count = match action {
-            "reindexText" | "changeCharset" | "splitLongChapter" => {
+            "reindexText" | "refreshText" | "changeCharset" | "splitLongChapter" => {
                 self.reindex_text(input, action)?
             }
             "reverseToc" => self.reverse_toc(input)?,

@@ -1360,7 +1360,7 @@ impl Store {
         };
         self.managed(&url)?;
         if !url.ends_with(".txt")
-            || (value.is_empty() && action != "splitLongChapter")
+            || (value.is_empty() && !matches!(action, "splitLongChapter" | "refreshText"))
             || value.len() > 8192
         {
             return Err("请选择有效的 TXT 编码或目录规则".into());
@@ -1384,17 +1384,15 @@ impl Store {
             [&url],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        if db
-            .prepare("SELECT 1 FROM caches WHERE substr(key,1,length(?1))=?1")?
-            .exists([format!("edit:{}", super::offline::prefix(&url))])?
-        {
-            return Err("本书有已编辑正文，已保留原目录".into());
+        if self.has_chapter_edits(&url)? {
+            return Err("本书有已编辑的章名或正文，已保留原目录".into());
         }
         let mut stmt = db.prepare(&self.catalog.queries["BookChapter.getChapterList"])?;
         let mut rows = stmt.query([&url])?;
         let mut offsets = vec![0];
         let mut current = false;
         let mut href = String::new();
+        let mut previous = Vec::new();
         while let Some(row) = rows.next()? {
             if row.get::<_, usize>("index")? + 1 != offsets.len()
                 || Some(&row.get::<_, u64>("start")?) != offsets.last()
@@ -1407,18 +1405,31 @@ impl Store {
                     .get::<_, Option<String>>("resourceUrl")?
                     .unwrap_or_default();
             }
-            offsets.push(row.get("end")?);
+            let end = row.get("end")?;
+            if action == "refreshText" {
+                previous.push((
+                    row.get::<_, String>("title")?,
+                    end,
+                    row.get::<_, bool>("isVolume")?,
+                    row.get::<_, Option<String>>("wordCount")?,
+                ));
+            }
+            offsets.push(end);
         }
         if !current {
             return Err("目录已变更，请重新打开书籍".into());
         }
         let path = Path::new(&url);
-        let rule: String = if change_charset {
-            db.query_row(
+        let rule: String = if change_charset || action == "refreshText" {
+            let saved: String = db.query_row(
                 "SELECT coalesce(tocUrl,'') FROM books WHERE bookUrl=?",
                 [&url],
                 |r| r.get(0),
-            )?
+            )?;
+            if !change_charset && saved != value {
+                return Err("目录规则已变更，请刷新后重试".into());
+            }
+            saved
         } else {
             value.clone()
         };
@@ -1452,6 +1463,25 @@ impl Store {
         };
         let pattern = dir.toc_rule.unwrap_or(rule);
         let chapters = dir.chapters;
+        // A Web refresh of an unchanged file must not invalidate the reader's chapter keys.
+        if action == "refreshText"
+            && pattern == value
+            && previous.len() == chapters.len()
+            && previous
+                .iter()
+                .zip(&chapters)
+                .all(|((title, end, volume, words), chapter)| {
+                    *title == chapter.title
+                        && Some(*end) == chapter.bytes.map(|v| v.1)
+                        && *volume == chapter.volume
+                        && *words == chapter.words
+                })
+        {
+            if reversed {
+                self.reverse_entries(&url)?;
+            }
+            return Ok(chapters.len());
+        }
         if chapters
             .iter()
             .any(|c| c.bytes.is_none_or(|(a, b)| b - a > 64 << 20))
@@ -1804,6 +1834,21 @@ fn check_txt_rule(reversed: bool) -> Result<()> {
         assert_eq!(read()?.0, first);
     }
     store.application("reindexText", &args("^第一章|^尾声")?)?;
+    let key: String = store
+        .db
+        .query_row("SELECT url FROM chapters WHERE [index]=0", [], |r| r.get(0))?;
+    let refresh = |rule: &str| serde_json::to_vec(&(url, &key, rule));
+    assert!(
+        store
+            .application("refreshText", &args("^第一章|^尾声")?)
+            .is_err()
+    );
+    assert!(
+        store
+            .application("refreshText", &refresh("^第二章")?)
+            .is_err()
+    );
+    store.application("refreshText", &refresh("^第一章|^尾声")?)?;
     assert_eq!(store.reversed_toc(url)?, reversed);
     if reversed {
         let title: String =
@@ -1823,6 +1868,16 @@ fn check_txt_rule(reversed: bool) -> Result<()> {
     let index = usize::from(reversed);
     assert_eq!(saved, (index, offset + 2, index, offset + 3));
     assert!(store.application("reindexText", &args("^第二章")?).is_err());
+    store.db.execute(
+        "INSERT INTO caches(key,value,deadline) VALUES (?,'旧章名',0)",
+        [format!("rename:{}{key}", super::offline::prefix(url))],
+    )?;
+    assert!(
+        store
+            .application("refreshText", &refresh("^第一章|^尾声")?)
+            .is_err()
+    );
+    assert_eq!(store.reversed_toc(url)?, reversed);
     assert_eq!(fs::read_to_string(path)?, text);
     Ok(())
 }
