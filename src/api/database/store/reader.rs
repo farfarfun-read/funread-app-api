@@ -75,11 +75,13 @@ impl Store {
         {
             return Err("模拟追读日期或章数无效".into());
         }
-        let (kind, total) = self.db.query_row(
+        let (kind, total): (i32, i32) = self.db.query_row(
             "SELECT type,totalChapterNum FROM books WHERE bookUrl=? AND readConfig IS ?",
             params![url, config],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let step = self.rows_per_chapter(&origin, &url)?;
+        let total = total.saturating_add(step - 1) / step;
         let [first, count] =
             chapters::chapter_options(true, start.unwrap_or(-1), daily.unwrap_or(-1), total);
         let changed = self.db.execute(
@@ -186,6 +188,7 @@ impl Store {
             count,
             book.get_ref("readConfig")?.as_str_or_null()?,
             today,
+            self.rows_per_chapter(origin, key)?,
         );
         let mut position = book.get::<_, i32>("durChapterPos")?.max(0);
         let requested = if mode == "audio" {

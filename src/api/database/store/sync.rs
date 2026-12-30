@@ -56,15 +56,8 @@ impl Store {
             return Err("本地阅读进度超出目录".into());
         }
         let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
-        // An upgraded Android directory may already be in ten-page chapters.
-        let pdf = book.origin == "loc_book"
-            && book.book_url.to_ascii_lowercase().ends_with(".pdf")
-            && self
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM chapters WHERE bookUrl=? AND [index]=0 AND title='第 1 页'",
-                )?
-                .exists([&book.book_url])?;
+        let step = self.rows_per_chapter(&book.origin, &book.book_url)?;
+        let pdf = step > 1;
         let mut remote = remote
             .map(|text| BookProgress::decode(&units(&text)).ok_or("远程阅读进度无效"))
             .transpose()?;
@@ -170,6 +163,7 @@ impl Store {
                             chapters,
                             r.get_ref(1)?.as_str_or_null()?,
                             today,
+                            step,
                         ))
                     },
                 )?;

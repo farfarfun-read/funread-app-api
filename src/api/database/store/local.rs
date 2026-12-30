@@ -820,6 +820,25 @@ fn extension(path: &Path) -> String {
 
 const PDF_CHAPTER_SIZE: usize = 10;
 
+impl Store {
+    // Existing Android directories already contain one row per chapter.
+    pub(super) fn rows_per_chapter(&self, origin: &str, url: &str) -> Result<i32> {
+        if origin == "loc_book"
+            && extension(Path::new(url)) == "pdf"
+            && self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM chapters WHERE bookUrl=? AND [index]=0 AND title='第 1 页'",
+                )?
+                .exists([url])?
+        {
+            Ok(PDF_CHAPTER_SIZE as i32)
+        } else {
+            Ok(1)
+        }
+    }
+}
+
 pub(super) fn android_pdf_progress(page: usize, hidden: bool) -> (usize, String, usize) {
     let chapter = page / PDF_CHAPTER_SIZE;
     let offset = page % PDF_CHAPTER_SIZE;

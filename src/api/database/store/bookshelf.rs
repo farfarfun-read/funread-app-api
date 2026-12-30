@@ -49,7 +49,7 @@ struct StartDate {
     day: i32,
 }
 
-pub(super) fn visible(total: i32, actual: i32, config: Option<&str>, today: Day) -> i32 {
+pub(super) fn visible(total: i32, actual: i32, config: Option<&str>, today: Day, step: i32) -> i32 {
     let simulation = config.and_then(|json| serde_json::from_str::<Simulation>(json).ok());
     if let Some(s) = simulation.filter(|s| s.read_simulating) {
         let first = s
@@ -64,6 +64,8 @@ pub(super) fn visible(total: i32, actual: i32, config: Option<&str>, today: Day)
             first,
             today,
         )
+        .saturating_mul(step)
+        .min(total)
     } else {
         actual
     }
@@ -114,25 +116,34 @@ impl Store {
             let online = !books::is_local(kind, &origin);
             let latest = row.get("latestChapterTime")?;
             let cover: Option<String> = row.get("customCoverUrl")?;
+            let url: String = row.get("bookUrl")?;
+            let step = self.rows_per_chapter(&origin, &url)?;
+            let total: i32 = row.get("totalChapterNum")?;
+            let index = row.get::<_, i32>("durChapterIndex")? / step;
             let count = if request.show_unread {
                 let config = row.get_ref("readConfig")?.as_str_or_null()?;
-                let total = row.get("totalChapterNum")?;
-                chapters::unread_chapters(
-                    visible(total, total, config, request.today),
-                    row.get("durChapterIndex")?,
-                )
+                let rows = visible(total, total, config, request.today, step);
+                chapters::unread_chapters(rows.saturating_add(step - 1) / step, index)
             } else {
                 0
             };
+            let (current, last) = if step > 1 && total > 0 {
+                (
+                    Some(format!("分段_{index}")),
+                    Some(format!("分段_{}", (total - 1) / step)),
+                )
+            } else {
+                (row.get("durChapterTitle")?, row.get("latestChapterTitle")?)
+            };
             books.push(ShelfBook {
-                key: row.get("bookUrl")?,
+                key: url,
                 name: row.get("name")?,
                 author: row.get("author")?,
                 cover: cover.filter(|s| !s.is_empty()).or(row.get("coverUrl")?),
                 origin,
                 online,
-                current: row.get("durChapterTitle")?,
-                latest: row.get("latestChapterTitle")?,
+                current,
+                latest: last,
                 unread: count,
                 highlight: row.get::<_, i32>("lastCheckCount")? > 0,
                 time: (online && request.show_time && !request.folders)
@@ -182,6 +193,54 @@ impl ShelfQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_unlocks_whole_chapters_and_keeps_the_short_last_group() -> Result<()> {
+        let db = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        db.db.execute_batch(r#"INSERT INTO books(bookUrl,name,origin,type,totalChapterNum,durChapterIndex,readConfig)
+            VALUES('file.pdf','画册','loc_book',264,23,4,'{"readSimulating":true,"dailyChapters":1,
+            "startDate":{"year":2026,"month":12,"day":1}}');
+            WITH RECURSIVE pages(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM pages WHERE i<22)
+            INSERT INTO chapters(bookUrl,[index],url,baseUrl,title,isVolume,isVip,isPay)
+            SELECT 'file.pdf',i,'file.pdf#'||i,'','第 '||(i+1)||' 页',0,0,0 FROM pages;"#)?;
+        for (day, expected) in [(1, 10), (2, 20), (3, 23)] {
+            let request = ShelfQuery {
+                group: -1,
+                sort: 0,
+                folders: false,
+                show_unread: true,
+                show_time: false,
+                today: (2026, 12, day),
+                now: 0,
+            };
+            let shelf = db.shelf_rows(&request)?;
+            assert_eq!(shelf[0].current.as_deref(), Some("分段_0"));
+            assert_eq!(shelf[0].latest.as_deref(), Some("分段_2"));
+            assert_eq!(shelf[0].unread, day - 1);
+            let state = db.reader(
+                "text",
+                &serde_json::to_vec(&("file.pdf", (), request.today))?,
+            )?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&state)?[2],
+                expected
+            );
+            let book = serde_json::json!({"bookUrl":"file.pdf","origin":"loc_book","name":"画册",
+                "author":"","type":264,"syncTime":0,"durChapterIndex":4,"durChapterPos":0,"durChapterTime":0});
+            let progress = serde_json::json!({"name":"画册","author":"","durChapterIndex":2,
+                "durChapterTitle":"分段_2","durChapterPos":9,"durChapterTime":100});
+            let input = serde_json::to_vec(&(book, progress.to_string(), 110, request.today))?;
+            let preview = db.remote_progress(&input, true)?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&preview)?[0],
+                if day < 3 { "hidden" } else { "download" }
+            );
+        }
+        db.db
+            .execute("UPDATE chapters SET title='分段_0' WHERE [index]=0", [])?;
+        assert_eq!(db.rows_per_chapter("loc_book", "file.pdf")?, 1);
+        Ok(())
+    }
 
     #[test]
     fn signed_groups_simulated_updates_and_folder_sort() -> Result<()> {
