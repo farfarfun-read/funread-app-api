@@ -340,9 +340,19 @@ impl Store {
                 }
             }
             "importSources" => self.import_sources(input)?,
-            "cacheCandidates" | "cacheCover" | "cacheSearch" | "cacheExplore" => {
-                self.cache_candidates(input, action)?
+            "clearCandidates" => {
+                let rows: Vec<(String, String, i64)> = serde_json::from_slice(input)?;
+                let mut delete = self
+                    .db
+                    .prepare_cached(&queries["SearchBook.deleteCandidate"])?;
+                let mut count = 0;
+                for row in rows {
+                    count += delete.execute(row)?;
+                }
+                count
             }
+            "cacheCandidates" | "updateCandidates" | "cacheCover" | "cacheSearch"
+            | "cacheExplore" => self.cache_candidates(input, action)?,
             "onlineBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
                 self.online_book(action, input)?
             }

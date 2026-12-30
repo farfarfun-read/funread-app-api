@@ -171,6 +171,13 @@ impl Store {
                 .as_str()
                 .filter(|u| !u.trim().is_empty())
                 .ok_or("缺少书籍地址")?;
+            // A filtered refresh owns only the returned rows. Other authors and
+            // results written since this search began must survive.
+            if action == "updateCandidates" {
+                self.db.prepare_cached(
+                    "DELETE FROM searchBooks WHERE bookUrl=? AND origin=? AND name=? AND time<=?",
+                )?.execute((url, &origin, title, now))?;
+            }
             count += insert.execute(params![
                 url,
                 origin,
@@ -746,6 +753,44 @@ fn change_source_cache_checks_origin_revision_and_omits_private_fields() -> Resu
     db.application("cacheCandidates", &save(7, json!([]))?)?;
     let matches = db.application("candidates", r#"["书"]"#.as_bytes())?;
     assert!(!matches.contains("甲"));
+    Ok(())
+}
+
+#[test]
+fn changing_sources_only_refreshes_visible_candidates_at_their_current_version() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let source = json!({"bookSourceUrl":"s","bookSourceName":"测试"});
+    db.application(
+        "importSources",
+        &serde_json::to_vec(&json!([false, false, 7, [source]]))?,
+    )?;
+    let row = |url, author| json!({"bookUrl":url,"origin":"s","name":"书","author":author});
+    let save = |time, rows: Value| serde_json::to_vec(&json!(["s", 7, "书", time, rows]));
+    let mut visible = row("a", "甲");
+    let hidden = row("b", "乙");
+    let newer = row("c", "丙");
+    db.application(
+        "cacheCandidates",
+        &save(10, json!([visible, hidden, newer]))?,
+    )?;
+    db.application("updateCandidates", &save(12, json!([newer]))?)?;
+    let clear = json!([["a", "s", 10], ["b", "other", 10], ["c", "s", 10]]);
+    db.application("clearCandidates", &serde_json::to_vec(&clear)?)?;
+    let read = r#"["书"]"#.as_bytes();
+    let matches = db.application("candidates", read)?;
+    assert!(!matches.contains("甲") && matches.contains("乙") && matches.contains("丙"));
+    visible["chapterWordCountText"] = "新版".into();
+    db.application("updateCandidates", &save(11, json!([visible]))?)?;
+    visible["chapterWordCountText"] = "过期".into();
+    db.application("updateCandidates", &save(10, json!([visible]))?)?;
+    let broken = save(13, json!([visible, {"origin":"wrong","name":"书"}]))?;
+    assert!(db.application("updateCandidates", &broken).is_err());
+    let matches = db.application("candidates", read)?;
+    for value in ["新版", "甲", "乙", "丙"] {
+        assert!(matches.contains(value));
+    }
+    assert!(!matches.contains("过期"));
     Ok(())
 }
 
