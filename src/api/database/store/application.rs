@@ -813,6 +813,9 @@ impl Store {
                 let mut seen = std::collections::HashSet::new();
                 for (index, (base, mut row)) in rows.iter().cloned().enumerate() {
                     let generated = time.checked_add(index as i64).ok_or("无效的规则编号")?;
+                    if kind == "replaceRule" {
+                        row = crate::api::imports::reviewed_replacement(row, &base)?;
+                    }
                     let id = if action == "reviewRules" && kind != "dictRule" {
                         match &row["id"] {
                             Value::Null => generated,
@@ -837,7 +840,7 @@ impl Store {
                     match kind.as_str() {
                         "replaceRule" => {
                             self.change_replacements(
-                                "saveReplacement",
+                                "importReplacement",
                                 &serde_json::to_vec(&(base, row))?,
                             )?;
                         }

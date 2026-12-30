@@ -50,6 +50,9 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
         4 => favorites::edit(bytes),
         5 => bookmarks::book_markdown(bytes),
         6 => update::assets(bytes),
+        51 => serde_json::to_string(
+            &imports::replacement_rows(serde_json::from_slice(bytes).ok()?).ok()?,
+        ),
         50 => serde_json::to_string(
             &legacy_source::normalize(serde_json::from_slice(bytes).ok()?).ok()?,
         ),

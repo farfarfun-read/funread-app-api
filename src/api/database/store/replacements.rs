@@ -3,7 +3,7 @@ use crate::api::rules::bounded_regex;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Replacement {
     // Android reflection exposes instance fields in DEX name order to Gson.
@@ -715,7 +715,7 @@ impl Store {
     pub(super) fn change_replacements(&self, key: &str, input: &[u8]) -> Result<Vec<u8>> {
         let sql = &self.catalog.queries;
         match key {
-            "saveReplacement" => {
+            "saveReplacement" | "importReplacement" => {
                 let (base, mut draft): (Option<Replacement>, Replacement) =
                     serde_json::from_slice(input)?;
                 if draft.pattern.is_empty() {
@@ -723,6 +723,15 @@ impl Store {
                 }
                 draft.apply("", &mut [])?;
                 let query = match (base, self.read_replacement(draft.id)?) {
+                    (Some(base), Some(current)) if key == "importReplacement" => {
+                        if base != current {
+                            return Err("规则已变更，请重新预览".into());
+                        }
+                        if draft.order == i32::MIN {
+                            draft.order = current.order;
+                        }
+                        "replace_rules.update"
+                    }
                     (Some(base), Some(current)) => {
                         draft.merge(&base, current)?;
                         "replace_rules.update"
@@ -730,10 +739,12 @@ impl Store {
                     (Some(_), None) => return Err("规则已删除，请重新打开".into()),
                     (None, Some(_)) => return Err("规则已存在，请勿覆盖".into()),
                     (None, None) => {
-                        draft.order = self
-                            .edge("ReplaceRule", false)?
-                            .checked_add(1)
-                            .ok_or("规则序号超出范围")?;
+                        if key != "importReplacement" || draft.order == i32::MIN {
+                            draft.order = self
+                                .edge("ReplaceRule", false)?
+                                .checked_add(1)
+                                .ok_or("规则序号超出范围")?;
+                        }
                         "replace_rules.insert"
                     }
                 };

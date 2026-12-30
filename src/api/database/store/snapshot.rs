@@ -748,7 +748,9 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
         ),
         (
             "replaceRule.json",
-            r#"[{"id":8,"order":23,"name":"r","pattern":"a"}]"#,
+            r#"[{"id":8,"order":23,"name":"r","pattern":"a","regex":"忽略"},
+                {"id":"17","replaceSummary":"旧排版","regex":"旧","replacement":"新","serialNumber":-9,"useTo":"山","enable":false},
+                {"id":18,"regex":"(","isRegex":true},{"regex":"缺少编号","enable":true}]"#,
         ),
         (
             "searchHistory.json",
@@ -835,6 +837,22 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
     assert_eq!(copy.data["books"].len(), 2);
     let mut target = Store::open(":memory:", true, "zh_CN", str::cmp)?;
     target.restore_snapshot(copy)?;
+    assert!(target.db.prepare(
+        "SELECT 1 FROM replace_rules WHERE id=17 AND name='旧排版' AND sortOrder=-9 AND pattern='旧'
+         AND replacement='新' AND scope='山' AND isEnabled=0 AND isRegex=0 AND scopeContent=1 AND scopeTitle=0"
+    )?.exists([])?);
+    assert!(
+        !target
+            .db
+            .prepare("SELECT 1 FROM replace_rules WHERE id=18")?
+            .exists([])?
+    );
+    assert!(
+        target
+            .db
+            .prepare("SELECT 1 FROM replace_rules WHERE pattern='缺少编号' AND isEnabled=1")?
+            .exists([])?
+    );
     assert_eq!(
         target
             .db

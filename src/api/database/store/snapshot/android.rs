@@ -151,7 +151,10 @@ pub(super) fn prepare(
             .ok_or("缺少书库表")?;
         let fields = entity["fields"].as_array().ok_or("缺少书库字段")?;
         let mut rows = vec![fields.iter().map(|f| f["columnName"].clone()).collect()];
-        let file = format!("{}.json", filename(table));
+        let mut file = format!("{}.json", filename(table));
+        if table == "replace_rules" && !names.contains(&file) {
+            file = "myBookReplaceRule.json".to_owned();
+        }
         // Android backups only include bookshelf metadata, never chapters or private book files.
         if table != "chapters" && !skip(table) && names.contains(&file) {
             let records: Vec<Value> = serde_json::from_slice(&read(&file)?)?;
@@ -161,6 +164,20 @@ pub(super) fn prepare(
                 }
                 if table == "book_sources" {
                     record = crate::api::legacy_source::normalize(record)?;
+                }
+                if table == "replace_rules" && record.get("regex").is_some() {
+                    let Some(rule) =
+                        crate::api::imports::replacement_rows(Value::Array(vec![record]))?.pop()
+                    else {
+                        continue;
+                    };
+                    record = rule;
+                    if record["id"].is_null() {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_millis();
+                        record["id"] = i64::try_from(now + rows.len() as u128)?.into();
+                    }
                 }
                 if table == "books" && local_origin(&record["origin"]) {
                     if skip("local") {
@@ -234,6 +251,34 @@ pub(super) fn prepare(
         edits: Default::default(),
         renames: Default::default(),
     })
+}
+
+#[test]
+fn legacy_replacement_file_is_optional_and_never_shadows_the_current_file() -> Result<()> {
+    let mut names = HashSet::from(["config.xml".to_owned(), "myBookReplaceRule.json".to_owned()]);
+    let read = |path: &str| -> Result<Vec<u8>> {
+        match path {
+            "config.xml" => Ok(b"<map/>".to_vec()),
+            "myBookReplaceRule.json" => {
+                Ok(br#"[{"id":23,"regex":"[","replaceSummary":"old"}]"#.to_vec())
+            }
+            "replaceRule.json" => Ok(br#"[{"id":17,"name":"modern","pattern":"x"}]"#.to_vec()),
+            _ => panic!("unexpected backup entry"),
+        }
+    };
+    let legacy = prepare(&names, read, &[])?;
+    let rules = &legacy.data["replace_rules"];
+    assert_eq!(rules[1][super::index(&rules[0], "id")?], 23);
+    assert_eq!(rules[1][super::index(&rules[0], "isEnabled")?], false);
+    assert_eq!(rules[1][super::index(&rules[0], "isRegex")?], false);
+    let skip = prepare(&names, read, &["replace_rules".into()])?;
+    assert_eq!(skip.data["replace_rules"].len(), 1);
+    names.insert("replaceRule.json".into());
+    let modern = prepare(&names, read, &[])?;
+    let rules = &modern.data["replace_rules"];
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[1][super::index(&rules[0], "id")?], 17);
+    Ok(())
 }
 
 #[test]
