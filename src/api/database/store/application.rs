@@ -860,20 +860,7 @@ impl Store {
                                     Value::from(key)
                                 }
                             };
-                            self.rules(
-                                if toc { "saveToc" } else { "saveDict" },
-                                &serde_json::to_vec(&(&original, &row))?,
-                            )?;
-                            if toc && original.is_null() && row["enable"] == false {
-                                self.db
-                                    .execute(&queries["TxtTocRule.enable"], (false, id))?;
-                            }
-                            if !toc && original.is_null() && row["enabled"] == false {
-                                self.db.execute(
-                                    &queries["DictRule.enable"],
-                                    (false, row["name"].as_str()),
-                                )?;
-                            }
+                            self.save_rule(toc, &serde_json::to_vec(&(original, row))?, true)?;
                         }
                         "httpTts" => {
                             let name = row["name"]
@@ -1817,6 +1804,8 @@ fn reviewed_rules_keep_ids_and_abort_when_preview_changed() -> Result<()> {
             .is_err()
     );
     let rows: Vec<Value> = serde_json::from_str(&db.rule_list(true, Some("42"))?)?;
+    assert_eq!(rows[0]["enabled"], false);
+    // ImportTxtTocRuleViewModel replaces the row with TxtTocRule's default enable = true.
     let edited = json!({"id":42,"name":"B","rule":"^B"});
     let update = json!(["txtRule", [[rows[0], edited]], 2]);
     db.application("reviewRules", &serde_json::to_vec(&update)?)?;
@@ -1828,7 +1817,7 @@ fn reviewed_rules_keep_ids_and_abort_when_preview_changed() -> Result<()> {
     assert_eq!(db.rule_list(true, Some("43"))?, "[]");
     let saved: Value = serde_json::from_str(&db.rule_list(true, Some("42"))?)?;
     assert_eq!(saved[0]["name"], "B");
-    assert_eq!(saved[0]["enabled"], false);
+    assert_eq!(saved[0]["enabled"], true);
     Ok(())
 }
 
