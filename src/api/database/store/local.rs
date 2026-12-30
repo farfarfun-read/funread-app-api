@@ -5,6 +5,7 @@ use funread_app_core::{content, epub_read::Epub, html, mobi::Mobi, text_file, um
 use regex::Regex;
 use rusqlite::params;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -226,6 +227,10 @@ impl OriginalText {
 }
 
 impl Entry {
+    fn identity(&self) -> (&str, &str, bool) {
+        (&self.href, &self.title, self.volume)
+    }
+
     fn text(title: String, start: u64, end: u64, units: u64, count: u64) -> Result<Self> {
         Ok(Self {
             title,
@@ -1302,7 +1307,7 @@ impl Store {
                         (charset, dir.toc_rule.unwrap_or_default(), dir.words, &url),
                     )?;
                 }
-                store.insert_entries(&url, &dir.chapters, false)?;
+                store.insert_entries(&url, &dir.chapters, false, None)?;
                 if store.reversed_toc(&url)? {
                     store.reverse_entries(&url)?;
                 }
@@ -1319,13 +1324,22 @@ impl Store {
         })
     }
 
-    fn insert_entries(&self, url: &str, entries: &[Entry], rebuilt: bool) -> Result<()> {
+    fn insert_entries(
+        &self,
+        url: &str,
+        entries: &[Entry],
+        rebuilt: bool,
+        keys: Option<&[String]>,
+    ) -> Result<()> {
         let mut insert = self.db.prepare_cached(
             "INSERT INTO chapters(bookUrl,[index],url,title,isVolume,baseUrl,isVip,isPay,resourceUrl,start,end,wordCount)
              VALUES(?1,?2,?3,?4,?5,'',0,0,?6,?7,?8,?9)")?;
         for (index, entry) in entries.iter().enumerate() {
-            let key = match (rebuilt, entry.bytes) {
-                (true, Some((start, end))) => format!("{url}#{index}:{start}-{end}:{}", entry.href),
+            let key = match (keys, rebuilt, entry.bytes) {
+                (Some(keys), _, _) => keys[index].clone(),
+                (_, true, Some((start, end))) => {
+                    format!("{url}#{index}:{start}-{end}:{}", entry.href)
+                }
                 _ => format!("{url}#{index}"),
             };
             insert.execute(params![
@@ -1341,6 +1355,204 @@ impl Store {
             ])?;
         }
         Ok(())
+    }
+
+    // Structured books have no stable byte ranges. Only carry chapter keys to
+    // an unambiguous match, since local edits and title options use those keys.
+    fn refresh_local(&self, url: &str, key: &str, rule: &str) -> Result<usize> {
+        let db = &self.db;
+        let (name, author, filename, saved, pos, title, charset, split) = db.query_row(
+            "SELECT name,author,originName,durChapterIndex,durChapterPos,durChapterTitle,charset,
+             CASE WHEN json_valid(readConfig) THEN coalesce(json_extract(readConfig,'$.splitLongChapter'),1) ELSE 1 END
+             FROM books WHERE bookUrl=? AND origin='loc_book' AND coalesce(tocUrl,'')=?",
+            (url, rule),
+            |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+                r.get::<_,usize>(3)?, r.get::<_,usize>(4)?, r.get::<_,Option<String>>(5)?,
+                r.get::<_,Option<String>>(6)?, r.get::<_,bool>(7)?)),
+        )?;
+        let mut old = Vec::new();
+        let mut used = HashSet::new();
+        {
+            let mut stmt = db.prepare(&self.catalog.queries["BookChapter.getChapterList"])?;
+            let mut rows = stmt.query([url])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get::<_, String>("url")?;
+                if row.get::<_, usize>("index")? != old.len()
+                    || id.is_empty()
+                    || !used.insert(id.clone())
+                {
+                    return Err("原目录序号或章节地址无效，已保留原目录".into());
+                }
+                old.push((
+                    id,
+                    Entry {
+                        title: row.get("title")?,
+                        href: row
+                            .get::<_, Option<String>>("resourceUrl")?
+                            .unwrap_or_default(),
+                        volume: row.get("isVolume")?,
+                        ..Entry::default()
+                    },
+                ));
+            }
+        }
+        if (old.is_empty() && !key.is_empty()) || (!old.is_empty() && !used.contains(key)) {
+            return Err("目录已变更，请重新打开书籍".into());
+        }
+        if self.has_chapter_edits(url)? {
+            return Err("本书有已编辑的章名或正文，已保留原目录".into());
+        }
+        let path = Path::new(url);
+        let mut dir = match extension(path).as_str() {
+            // Nonempty text catalogs take the byte-range path in reindex_text.
+            kind @ ("txt" | "md") => {
+                if rule.len() > 8192 {
+                    return Err("请选择有效的目录规则".into());
+                }
+                let patterns = if rule.is_empty() {
+                    self.toc_patterns()?
+                } else {
+                    vec![rule.to_owned()]
+                };
+                if kind == "txt" {
+                    Directory::decode_text(
+                        path,
+                        &patterns,
+                        charset.as_deref().filter(|s| !s.is_empty()),
+                        !rule.is_empty(),
+                        split,
+                    )?
+                } else {
+                    // Markdown was converted to UTF-8 once at import.
+                    Directory::text_chapters(
+                        File::open(path)?,
+                        &patterns,
+                        &mut [],
+                        !rule.is_empty(),
+                        split,
+                        None,
+                    )?
+                }
+            }
+            _ => Directory::read(path, &filename, &[], None, &ImportOptions::default())?,
+        };
+        let chapters = &mut dir.chapters;
+        if chapters.is_empty()
+            || chapters
+                .iter()
+                .any(|c| c.bytes.is_some_and(|(a, b)| b - a > 64 << 20))
+        {
+            return Err("目录为空或章节过长，已保留原目录".into());
+        }
+        if self.reversed_toc(url)? {
+            chapters.reverse();
+        }
+        if old.len() == chapters.len()
+            && old
+                .iter()
+                .zip(chapters.iter())
+                .all(|((_, a), b)| a.identity() == b.identity())
+        {
+            return Ok(chapters.len());
+        }
+
+        let mut keys = vec![String::new(); chapters.len()];
+        let mut moved = Vec::with_capacity(old.len());
+        let mut titles = HashMap::new();
+        if old.is_empty() {
+            for (index, chapter) in chapters.iter().enumerate() {
+                titles
+                    .entry(chapter.title.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(index));
+            }
+        } else {
+            let mut target = HashMap::new();
+            for (index, chapter) in chapters.iter().enumerate() {
+                target
+                    .entry(chapter.identity())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(index));
+            }
+            for (id, chapter) in &old {
+                let index = target
+                    .remove(&chapter.identity())
+                    .flatten()
+                    .ok_or("章节缺失或重复，已保留原目录")?;
+                keys[index].clone_from(id);
+                moved.push(index);
+            }
+        }
+        let mut next = 0;
+        for id in keys.iter_mut().filter(|id| id.is_empty()) {
+            loop {
+                *id = format!("{url}#refresh:{next}");
+                next += 1;
+                if !used.contains(id) {
+                    break;
+                }
+            }
+        }
+        let locate = |index: usize, title: Option<&str>| -> Result<usize> {
+            let dest = if old.is_empty() {
+                title.and_then(|t| titles.get(t)).copied().flatten()
+            } else {
+                moved.get(index).copied()
+            };
+            dest.ok_or_else(|| "无法确定书签或阅读进度对应的章节，已保留原目录".into())
+        };
+        let current = if old.is_empty()
+            && saved == 0
+            && pos == 0
+            && title.as_deref().is_none_or(str::is_empty)
+        {
+            0
+        } else {
+            locate(saved, title.as_deref())?
+        };
+        let mut max_pos = HashMap::from([(current, pos)]);
+        let mut marks = db.prepare("SELECT time,chapterIndex,chapterName,chapterPos FROM bookmarks WHERE bookName=? AND bookAuthor=?")?;
+        let records = marks
+            .query_map((&name, &author), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, usize>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (time, index, title, offset) in records {
+            let dest = locate(index, Some(&title))?;
+            max_pos
+                .entry(dest)
+                .and_modify(|v| *v = (*v).max(offset))
+                .or_insert(offset);
+            db.execute(
+                "UPDATE bookmarks SET chapterIndex=?,chapterName=? WHERE time=?",
+                params![dest, chapters[dest].title, time],
+            )?;
+        }
+        db.execute("DELETE FROM chapters WHERE bookUrl=?", [url])?;
+        self.insert_entries(url, chapters, true, Some(&keys))?;
+        db.execute(
+            "UPDATE books SET totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,
+             charset=coalesce(?,charset),tocUrl=coalesce(?,tocUrl),wordCount=coalesce(?,wordCount) WHERE bookUrl=?",
+            params![chapters.len(), current, chapters[current].title, chapters.last().map(|c| &c.title),
+                dir.charset,dir.toc_rule,dir.words,url],
+        )?;
+        // chapter_file needs the new physical order. A failed check rolls the
+        // entire transaction back, including bookmark and book updates.
+        for (index, offset) in max_pos {
+            if offset > 0 {
+                let read =
+                    self.chapter_file(url.to_owned(), index.try_into()?, &keys[index], true)?;
+                if offset > read()?.0.encode_utf16().count() {
+                    return Err("书签或进度超出新章节，已保留原目录".into());
+                }
+            }
+        }
+        Ok(chapters.len())
     }
 
     pub(super) fn reindex_text(&self, input: &[u8], action: &str) -> Result<usize> {
@@ -1359,7 +1571,21 @@ impl Store {
             serde_json::from_slice(input)?
         };
         self.managed(&url)?;
-        if !url.ends_with(".txt")
+        let path = Path::new(&url);
+        let format = extension(path);
+        if action == "refreshText" {
+            if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+                return Err("文件不在本地书库中".into());
+            }
+            match format.as_str() {
+                "txt" | "md" if !key.is_empty() => (),
+                "txt" | "md" | "epub" | "umd" | "mobi" | "azw" | "azw3" => {
+                    return self.refresh_local(&url, &key, &value);
+                }
+                _ => return Err("此格式不支持刷新目录".into()),
+            }
+        }
+        if (format != "txt" && action != "refreshText")
             || (value.is_empty() && !matches!(action, "splitLongChapter" | "refreshText"))
             || value.len() > 8192
         {
@@ -1419,7 +1645,6 @@ impl Store {
         if !current {
             return Err("目录已变更，请重新打开书籍".into());
         }
-        let path = Path::new(&url);
         let rule: String = if change_charset || action == "refreshText" {
             let saved: String = db.query_row(
                 "SELECT coalesce(tocUrl,'') FROM books WHERE bookUrl=?",
@@ -1528,7 +1753,7 @@ impl Store {
             )?;
         }
         db.execute("DELETE FROM chapters WHERE bookUrl=?", [&url])?;
-        self.insert_entries(&url, &chapters, true)?;
+        self.insert_entries(&url, &chapters, true, None)?;
         db.execute(
             "UPDATE books SET tocUrl=?,totalChapterNum=?,durChapterIndex=?,durChapterPos=?,
              durChapterTitle=?,latestChapterTitle=?,charset=coalesce(?,charset),wordCount=?,
@@ -1677,6 +1902,195 @@ impl Store {
             Ok((edit.unwrap_or(text), images.names, offsets))
         })
     }
+}
+
+#[test]
+fn epub_refresh_relinks_reversed_chapters_and_rolls_back_unmatched_entries() -> Result<()> {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let path = root.path().join("books/one/book.epub");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let url = path.to_str().unwrap();
+    let write = |ids: &str| -> Result<()> {
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        let mut page = |name: &str, text: &str| -> Result<()> {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(text.as_bytes())?;
+            Ok(())
+        };
+        page(
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#,
+        )?;
+        let mut nav = String::from("<nav><ol>");
+        let mut manifest = String::from(r#"<item id="nav" href="nav.xhtml" properties="nav"/>"#);
+        let mut spine = String::new();
+        let mut files = HashSet::new();
+        for id in ids.chars() {
+            nav.push_str(&format!(r#"<li><a href="{id}.xhtml">{id}</a></li>"#));
+            if files.insert(id) {
+                manifest.push_str(&format!(r#"<item id="{id}" href="{id}.xhtml"/>"#));
+                spine.push_str(&format!(r#"<itemref idref="{id}"/>"#));
+                page(
+                    &format!("OPS/{id}.xhtml"),
+                    &format!("<html><body>😀{id}正文</body></html>"),
+                )?;
+            }
+        }
+        page(
+            "OPS/book.opf",
+            &format!("<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>"),
+        )?;
+        page("OPS/nav.xhtml", &format!("{nav}</ol></nav>"))?;
+        zip.finish()?;
+        Ok(())
+    };
+    write("ab")?;
+    Store::prepare_import(
+        url.into(),
+        "山水.epub".into(),
+        100,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
+    let key = format!("{url}#1");
+    let refresh = |key: &str| serde_json::to_vec(&(url, key, ""));
+    store.db.execute_batch(
+        "UPDATE books SET name='自定书名',durChapterPos=3,readConfig='{\"reverseToc\":true}';
+         INSERT INTO bookmarks SELECT 9,name,author,1,2,'b','b','笔记' FROM books;",
+    )?;
+    store.reverse_entries(url)?;
+    let state = |store: &Store| -> Result<(String, usize, usize, usize, usize, String)> {
+        Ok(store.db.query_row(
+            "SELECT name,durChapterIndex,durChapterPos,chapterIndex,chapterPos,
+             (SELECT group_concat(title,'') FROM (SELECT title FROM chapters ORDER BY [index]))
+             FROM books,bookmarks",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?)
+    };
+    store.application("refreshText", &refresh(&key)?)?;
+    assert_eq!(state(&store)?, ("自定书名".into(), 1, 3, 0, 2, "ba".into()));
+    write("axby")?;
+    for stale in ["", "stale"] {
+        assert!(store.application("refreshText", &refresh(stale)?).is_err());
+    }
+    store.application("refreshText", &refresh(&key)?)?;
+    assert!(store.reversed_toc(url)?);
+    assert_eq!(
+        state(&store)?,
+        ("自定书名".into(), 3, 3, 1, 2, "ybxa".into())
+    );
+    assert!(
+        store.chapter_file(url.into(), 1, &key, false)?()?
+            .0
+            .contains("😀b正文")
+    );
+    let original = state(&store)?;
+    for invalid in ["axy", "axbyb"] {
+        write(invalid)?;
+        assert!(store.application("refreshText", &refresh(&key)?).is_err());
+        assert_eq!(state(&store)?, original);
+    }
+    write("axbcy")?;
+    store
+        .db
+        .execute("UPDATE bookmarks SET chapterPos=999", [])?;
+    let invalid = state(&store)?;
+    assert!(store.application("refreshText", &refresh(&key)?).is_err());
+    assert_eq!(state(&store)?, invalid);
+    store.db.execute("UPDATE bookmarks SET chapterPos=2", [])?;
+    store.application("refreshText", &refresh(&key)?)?;
+    assert_eq!(
+        state(&store)?,
+        ("自定书名".into(), 4, 3, 2, 2, "ycbxa".into())
+    );
+    store.application(
+        "editChapter",
+        &serde_json::to_vec(&(url, 2, &key, (), "手写正文", ("b", "手改标题")))?,
+    )?;
+    write("axbcyd")?;
+    assert!(store.application("refreshText", &refresh(&key)?).is_err());
+    assert_eq!(
+        store.chapter_file(url.into(), 2, &key, false)?()?.0,
+        "手写正文"
+    );
+    assert_eq!(state(&store)?.5, "yc手改标题xa");
+    Ok(())
+}
+
+#[test]
+fn empty_local_directory_recovers_unique_titles_without_rewriting_markdown() -> Result<()> {
+    for ext in ["txt", "md"] {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(
+            root.path().join("funread.db").to_str().unwrap(),
+            true,
+            "zh_CN",
+            str::cmp,
+        )?;
+        let path = root.path().join(format!("books/one/book.{ext}"));
+        fs::create_dir_all(path.parent().unwrap())?;
+        let url = path.to_str().unwrap();
+        let text = "第一章 山\n😀正文\n第二章 水\n终点";
+        fs::write(&path, text)?;
+        Store::prepare_import(
+            url.into(),
+            format!("山水.{ext}"),
+            100,
+            &[],
+            None,
+            None,
+            ImportOptions::default(),
+        )?(&mut store)?;
+        let empty = serde_json::to_vec(&(url, "", ""))?;
+        let old = serde_json::to_vec(&(url, format!("{url}#0"), ""))?;
+        store.application("refreshText", &old)?;
+        assert!(store.application("refreshText", &empty).is_err());
+        store.db.execute_batch(
+            "UPDATE books SET durChapterIndex=1,durChapterPos=3,durChapterTitle='第二章 水',readConfig='{\"reverseToc\":true}';
+             INSERT INTO bookmarks SELECT 9,name,author,0,6,'第一章 山','正文','笔记' FROM books;
+             DELETE FROM chapters;",
+        )?;
+        assert!(store.application("refreshText", &old).is_err());
+        fs::write(&path, format!("{text}\n第二章 水\n重名"))?;
+        assert!(store.application("refreshText", &empty).is_err());
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM chapters", [], |r| r
+                    .get::<_, usize>(0))?,
+            0
+        );
+        fs::write(&path, text)?;
+        store.application("refreshText", &empty)?;
+        let progress: (usize, usize, usize, usize) = store.db.query_row(
+            "SELECT durChapterIndex,durChapterPos,chapterIndex,chapterPos FROM books,bookmarks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(progress, (0, 3, 1, 6));
+        assert_eq!(fs::read_to_string(&path)?, text);
+    }
+    Ok(())
 }
 
 #[test]
