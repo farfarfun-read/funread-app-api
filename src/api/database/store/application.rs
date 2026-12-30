@@ -72,6 +72,23 @@ impl Store {
                 "searchSources" => self.search_sources(serde_json::from_slice(input)?)?,
                 "cachedMedia" => self.media_list(input)?,
                 "liveMedia" => self.live_media()?,
+                "legacyCoverRule" => {
+                    serde_json::from_slice::<[(); 0]>(input)?;
+                    let rule: Option<String> = self
+                        .db
+                        .query_row(
+                            "SELECT value FROM caches WHERE key='funreadCoverRuleConfig'
+                         AND (deadline=0 OR deadline>unixepoch('subsec')*1000)
+                         AND typeof(value)='text' AND length(CAST(value AS BLOB))<=1048576",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let saved = rule.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                    serde_json::to_vec(&saved.map(|value| serde_json::json!({
+                        "enable": value["enable"], "searchUrl": value["searchUrl"], "coverRule": value["coverRule"],
+                    })))?
+                }
                 "downloadRange" => {
                     let (url,): (String,) = serde_json::from_slice(input)?;
                     let range: Option<String> = self
@@ -1181,6 +1198,29 @@ fn android_toc_defaults_keep_order_and_do_not_replace_local_rules() -> Result<()
     db.db.execute("DELETE FROM txtTocRules WHERE id=-1", [])?;
     db.application("seedToc", b"[]")?;
     assert_eq!(db.rule_list(true, Some("-1"))?, "[]");
+    Ok(())
+}
+
+#[test]
+fn legacy_cover_rule_reads_only_the_active_public_fields() -> Result<()> {
+    let mut db = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+    db.db.execute(
+        "INSERT INTO caches VALUES ('funreadCoverRuleConfig',?,0)",
+        [r#"{"enable":false,"searchUrl":"https://example.invalid","coverRule":"img@src","header":"private"}"#],
+    )?;
+    let rule: Value = serde_json::from_str(&db.application("legacyCoverRule", b"[]")?)?;
+    assert_eq!(
+        rule[0],
+        serde_json::json!({
+            "enable":false,"searchUrl":"https://example.invalid","coverRule":"img@src"
+        })
+    );
+    db.db.execute("UPDATE caches SET deadline=1", [])?;
+    assert_eq!(db.application("legacyCoverRule", b"[]")?, "[null,[]]");
+    db.db
+        .execute("UPDATE caches SET value='broken', deadline=0", [])?;
+    assert_eq!(db.application("legacyCoverRule", b"[]")?, "[null,[]]");
+    assert!(db.application("legacyCoverRule", br#"["other"]"#).is_err());
     Ok(())
 }
 

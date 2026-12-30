@@ -202,11 +202,12 @@ pub(super) fn prepare(
             if names.contains(&file) {
                 let bytes = read(&file)?;
                 if bytes.len() <= 1024 * 1024 {
-                    // A damaged optional upload rule must not block recovery
-                    // of books. Flutter reports the skipped rule on restore.
+                    // Damaged optional rules must not block recovery of books.
                     settings[key] = match serde_json::from_slice(&bytes) {
                         Ok(value) => value,
-                        Err(_) if key == "directLinkUploadRule" => Value::Null,
+                        Err(_) if matches!(key, "directLinkUploadRule" | "coverRule") => {
+                            Value::Null
+                        }
                         Err(error) => return Err(error.into()),
                     };
                 }

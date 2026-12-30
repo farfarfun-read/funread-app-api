@@ -12,10 +12,11 @@ use std::{
 use tempfile::TempDir;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-const ANDROID_CONFIGS: [&str; 4] = [
+const ANDROID_CONFIGS: [&str; 5] = [
     "readConfig",
     "shareReadConfig",
     "themeConfig",
+    "coverRule",
     "directLinkUploadRule",
 ];
 
@@ -636,18 +637,24 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
         "uploadUrl":"https://example.invalid/upload",
         "downloadUrlRule":"$.msg","summary":"example","compress":true
     });
+    let cover = serde_json::json!({
+        "enable":false,"searchUrl":"https://example.invalid/?q={{key}}","coverRule":"img@src"
+    });
     let write = store.snapshot(
-        serde_json::json!({"xml":"<map/>","directLinkUploadRule":rule}),
+        serde_json::json!({"xml":"<map/>","directLinkUploadRule":rule,"coverRule":cover}),
         true,
     )?;
     let exported: Value = serde_json::from_str(&write()?)?;
     let path = exported[0].as_str().unwrap();
     let (_, names) = Store::open_snapshot(&root, path)?;
     assert!(names.contains("directLinkUploadRule.json"));
+    assert!(names.contains("coverRule.json"));
     let without = Store::prepare_snapshot(root.clone(), path, &["settings".into()])?;
     assert!(without.settings.get("directLinkUploadRule").is_none());
+    assert!(without.settings.get("coverRule").is_none());
     let copy = Store::prepare_snapshot(root, path, &[])?;
     assert_eq!(copy.settings["directLinkUploadRule"], rule);
+    assert_eq!(copy.settings["coverRule"], cover);
     assert_eq!(copy.data["search_keywords"].len(), 2);
     assert_eq!(copy.data["books"].len(), 2);
     let mut target = Store::open(":memory:", true, "zh_CN", str::cmp)?;
