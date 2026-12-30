@@ -193,7 +193,7 @@ fn cached_online_spaces(body: String) -> String {
         return body;
     }
     static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let token = r"(?:\x{a0}|&(?:amp;)?(?:nbsp|#0*160|#x0*a0);)";
+        let token = r"(?:\x{a0}|&(?:amp;)*(?:nbsp|#0*160|#x0*a0);)";
         regex::Regex::new(&format!(r"(?i){token}(?:[ \t　]*{token})*")).unwrap()
     });
     let mut output = String::new();
@@ -988,10 +988,10 @@ mod tests {
 
     #[test]
     fn cached_export_clears_spacing_but_preserves_quotes_and_other_entities() {
-        let text = "😀&nbsp;&nbsp;甲&#160;&#xa0;乙\n&amp;nbsp;\n\u{a0}丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙";
+        let text = "😀&nbsp;&nbsp;甲&#160;&#xa0;乙\n&amp;nbsp;\n\u{a0}丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙\n&amp;amp;nbsp;&amp;amp;#0160;雪";
         assert_eq!(
             cached_online_spaces(text.to_owned()),
-            "😀 甲 乙\n \n 丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙"
+            "😀 甲 乙\n \n 丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙\n 雪"
         );
     }
 
