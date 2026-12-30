@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 struct Entry {
@@ -231,6 +232,19 @@ impl Entry {
         (&self.href, &self.title, self.volume)
     }
 
+    fn check_text_offset(&self, source: &Path, offset: u64) -> Result<()> {
+        let (start, end) = self.bytes.ok_or("缺少章节范围")?;
+        let mut file = File::open(source)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut body = String::new();
+        if file.take(end - start).read_to_string(&mut body)? as u64 != end - start
+            || offset > body.encode_utf16().count() as u64
+        {
+            return Err("书签或进度超出新章节，已保留原目录".into());
+        }
+        Ok(())
+    }
+
     fn text(title: String, start: u64, end: u64, units: u64, count: u64) -> Result<Self> {
         Ok(Self {
             title,
@@ -367,6 +381,20 @@ impl Directory {
         explicit: bool,
         split: bool,
     ) -> Result<Self> {
+        let (dir, copy) = Self::stage_text(path, patterns, charset, explicit, split)?;
+        if let Some(copy) = copy {
+            copy.persist(text_path(path, &dir.chapters[0].href)?)?;
+        }
+        Ok(dir)
+    }
+
+    fn stage_text(
+        path: &Path,
+        patterns: &[String],
+        charset: Option<&str>,
+        explicit: bool,
+        split: bool,
+    ) -> Result<(Self, Option<tempfile::NamedTempFile>)> {
         let mut file = BufReader::new(File::open(path)?);
         let mut prefix = Vec::new();
         file.by_ref().take(8192).read_to_end(&mut prefix)?;
@@ -431,12 +459,12 @@ impl Directory {
                 "charset:{}",
                 if gb2312 { "GB2312" } else { encoding.name() }
             );
-            temp.persist(text_path(path, &href)?)?;
             for chapter in &mut dir.chapters {
                 chapter.href.clone_from(&href);
             }
+            return Ok((dir, Some(temp)));
         }
-        Ok(dir)
+        Ok((dir, None))
     }
 
     fn text_chapters(
@@ -1403,8 +1431,9 @@ impl Store {
             return Err("本书有已编辑的章名或正文，已保留原目录".into());
         }
         let path = Path::new(url);
+        let mut decoded = None;
         let mut dir = match extension(path).as_str() {
-            // Nonempty text catalogs take the byte-range path in reindex_text.
+            // A replaced file no longer shares byte ranges with the old catalog.
             kind @ ("txt" | "md") => {
                 if rule.len() > 8192 {
                     return Err("请选择有效的目录规则".into());
@@ -1415,13 +1444,15 @@ impl Store {
                     vec![rule.to_owned()]
                 };
                 if kind == "txt" {
-                    Directory::decode_text(
+                    let (dir, copy) = Directory::stage_text(
                         path,
                         &patterns,
                         charset.as_deref().filter(|s| !s.is_empty()),
                         !rule.is_empty(),
                         split,
-                    )?
+                    )?;
+                    decoded = copy;
+                    dir
                 } else {
                     // Markdown was converted to UTF-8 once at import.
                     Directory::text_chapters(
@@ -1447,7 +1478,8 @@ impl Store {
         if self.reversed_toc(url)? {
             chapters.reverse();
         }
-        if old.len() == chapters.len()
+        if dir.words.is_none()
+            && old.len() == chapters.len()
             && old
                 .iter()
                 .zip(chapters.iter())
@@ -1544,13 +1576,20 @@ impl Store {
         // chapter_file needs the new physical order. A failed check rolls the
         // entire transaction back, including bookmark and book updates.
         for (index, offset) in max_pos {
-            if offset > 0 {
+            if offset > 0 && chapters[index].bytes.is_some() {
+                let source = decoded.as_ref().map_or(path, |file| file.path());
+                chapters[index].check_text_offset(source, offset as u64)?;
+            } else if offset > 0 {
                 let read =
                     self.chapter_file(url.to_owned(), index.try_into()?, &keys[index], true)?;
                 if offset > read()?.0.encode_utf16().count() {
                     return Err("书签或进度超出新章节，已保留原目录".into());
                 }
             }
+        }
+        if let Some(copy) = decoded {
+            // Never replace a still-readable decoded copy on a failed remap.
+            copy.persist(text_path(path, &chapters[0].href)?)?;
         }
         Ok(chapters.len())
     }
@@ -1577,8 +1616,28 @@ impl Store {
             if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
                 return Err("文件不在本地书库中".into());
             }
+            let modified: i64 = path
+                .metadata()?
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .try_into()?;
+            let latest: i64 = self.db.query_row(
+                "SELECT latestChapterTime FROM books WHERE bookUrl=? AND origin='loc_book'",
+                [&url],
+                |r| r.get(0),
+            )?;
+            let now: i64 = SystemTime::now()
+                .duration_since(UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?;
+            self.db.execute(
+                "UPDATE books SET latestChapterTime=? WHERE bookUrl=?",
+                (now.max(modified), &url),
+            )?;
             match format.as_str() {
-                "txt" | "md" if !key.is_empty() => (),
+                "txt" | "md" if !key.is_empty() && modified <= latest => (),
                 "txt" | "md" | "epub" | "umd" | "mobi" | "azw" | "azw3" => {
                     return self.refresh_local(&url, &key, &value);
                 }
@@ -1717,14 +1776,7 @@ impl Store {
             if change_charset {
                 let chapter = chapters.get(i).ok_or("新编码下无法定位原章节")?;
                 if pos > 0 {
-                    let (start, end) = chapter.bytes.ok_or("缺少章节范围")?;
-                    let mut file = File::open(text_path(path, &chapter.href)?)?;
-                    file.seek(SeekFrom::Start(start))?;
-                    let mut body = String::new();
-                    file.take(end - start).read_to_string(&mut body)?;
-                    if pos > body.encode_utf16().count() as u64 {
-                        return Err("新编码下无法定位原书签或进度".into());
-                    }
+                    chapter.check_text_offset(&text_path(path, &chapter.href)?, pos)?;
                 }
                 return Ok((i, pos));
             }
@@ -2034,6 +2086,61 @@ fn epub_refresh_relinks_reversed_chapters_and_rolls_back_unmatched_entries() -> 
         "手写正文"
     );
     assert_eq!(state(&store)?.5, "yc手改标题xa");
+    Ok(())
+}
+
+#[test]
+fn failed_refresh_of_replaced_text_keeps_decoded_copy_and_timestamp() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let path = root.path().join("books/one/book.txt");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let url = path.to_str().unwrap();
+    fs::write(&path, "\u{feff}第一章 山\n一段😀\n第二章 水\n山水相逢")?;
+    Store::prepare_import(
+        url.into(),
+        "山水.txt".into(),
+        100,
+        &[],
+        None,
+        None,
+        ImportOptions::default(),
+    )?(&mut store)?;
+    let key = format!("{url}#1");
+    let input = serde_json::to_vec(&(url, &key, ""))?;
+    store.db.execute_batch(
+        "UPDATE books SET durChapterIndex=1,durChapterTitle='第二章 水',durChapterPos=9;",
+    )?;
+    fs::write(&path, "\u{feff}第一章 山\n开头\n第二章 水\n短")?;
+    assert!(
+        store
+            .application("refreshText", &input)
+            .unwrap_err()
+            .to_string()
+            .contains("超出新章节")
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT latestChapterTime FROM books", [], |r| r
+                .get::<_, i64>(0))?,
+        100
+    );
+    assert_eq!(
+        store.chapter_file(url.into(), 1, &key, false)?()?.0,
+        "第二章 水\n山水相逢"
+    );
+    fs::write(&path, "\u{feff}第一章 山\n开头\n第二章 水\n换了新的内容")?;
+    store.application("refreshText", &input)?;
+    assert_eq!(
+        store.chapter_file(url.into(), 1, &key, false)?()?.0,
+        "第二章 水\n换了新的内容"
+    );
     Ok(())
 }
 
