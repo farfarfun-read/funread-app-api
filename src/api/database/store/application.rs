@@ -20,6 +20,42 @@ fn speech_choice(s: &str) -> bool {
     })
 }
 
+// Compare inside the write transaction. Enabling, regrouping and reordering
+// can change a source without changing its local revision.
+fn verify_source(row: &rusqlite::Row<'_>, base: &Value, web_book: bool) -> Result<()> {
+    use rusqlite::types::ValueRef;
+    for field in row.as_ref().column_names() {
+        let same = match row.get_ref(field)? {
+            ValueRef::Null => base[field].is_null(),
+            ValueRef::Integer(i) => {
+                base[field] == i || base[field].as_bool().is_some_and(|v| i == i64::from(v))
+            }
+            // The browser receives nested book rules as objects, not SQLite text.
+            ValueRef::Text(s)
+                if web_book
+                    && base[field].is_object()
+                    && matches!(
+                        field,
+                        "ruleSearch"
+                            | "ruleExplore"
+                            | "ruleBookInfo"
+                            | "ruleToc"
+                            | "ruleContent"
+                            | "ruleReview"
+                    ) =>
+            {
+                serde_json::from_slice::<Value>(s).is_ok_and(|parsed| parsed == base[field])
+            }
+            ValueRef::Text(s) => base[field].as_str().map(str::as_bytes) == Some(s),
+            _ => false,
+        };
+        if !same {
+            return Err("来源已变更，请重新打开".into());
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub(super) fn import_id_column(table: &str) -> Option<&'static str> {
         match table {
@@ -556,23 +592,7 @@ impl Store {
                         }
                         let mut result = query.query([url])?;
                         let row = result.next()?.ok_or("来源已删除")?;
-                        for field in row.as_ref().column_names() {
-                            use rusqlite::types::ValueRef;
-                            let same = match row.get_ref(field)? {
-                                ValueRef::Null => base[field].is_null(),
-                                ValueRef::Integer(i) => {
-                                    base[field] == i
-                                        || base[field].as_bool().is_some_and(|v| i == i64::from(v))
-                                }
-                                ValueRef::Text(s) => {
-                                    base[field].as_str().map(str::as_bytes) == Some(s)
-                                }
-                                _ => false,
-                            };
-                            if !same {
-                                return Err("来源已变更，请重新打开".into());
-                            }
-                        }
+                        verify_source(row, &base, false)?;
                         revision = revision.max(
                             base["lastUpdateTime"]
                                 .as_i64()
@@ -597,6 +617,41 @@ impl Store {
                     self.normalize_sources()?;
                 }
                 inserted
+            }
+            "removeWebSources" => {
+                // Only the service supplies revisions. The public lastUpdateTime
+                // is the source author's timestamp and can survive an edit.
+                let (rss, rows): (bool, Vec<(i64, Value)>) = serde_json::from_slice(input)?;
+                let (table, key, lookup) = if rss {
+                    ("rssSources", "sourceUrl", "RssSource.getByKey")
+                } else {
+                    ("book_sources", "bookSourceUrl", "BookSource.getBookSource")
+                };
+                let keys = rows
+                    .iter()
+                    .map(|(revision, base)| {
+                        Ok((
+                            base[key].as_str().ok_or("缺少来源地址")?.to_owned(),
+                            *revision,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let published = self.import_versions(table, &keys)?;
+                let mut query = self.db.prepare_cached(&queries[lookup])?;
+                let mut urls = Vec::with_capacity(keys.len());
+                for ((revision, mut base), time) in rows.into_iter().zip(published) {
+                    if base["lastUpdateTime"] != time {
+                        return Err("来源已变更，请刷新".into());
+                    }
+                    base["lastUpdateTime"] = revision.into();
+                    let url = base[key].as_str().ok_or("缺少来源地址")?;
+                    let mut result = query.query([url])?;
+                    let row = result.next()?.ok_or("来源已删除")?;
+                    verify_source(row, &base, !rss)?;
+                    urls.push(url.to_owned());
+                }
+                self.remove_sources(&serde_json::to_vec(&(!rss, &urls))?)?;
+                urls.len()
             }
             "removeSelected" => {
                 let (books, rows): (bool, Vec<Value>) = serde_json::from_slice(input)?;
@@ -1244,6 +1299,71 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
         serde_json::from_str::<Value>(&saved)?,
         serde_json::json!({"useReplaceRule":false,"reSegment":true,"imageStyle":"SINGLE","pageAnim":0})
     );
+    Ok(())
+}
+
+#[test]
+fn web_deletion_checks_both_source_versions_and_all_rows_before_removal() -> Result<()> {
+    use serde_json::json;
+    for rss in [false, true] {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        let (table, key, name, lookup) = if rss {
+            ("rssSources", "sourceUrl", "sourceName", "RssSource.all")
+        } else {
+            (
+                "book_sources",
+                "bookSourceUrl",
+                "bookSourceName",
+                "BookSource.all",
+            )
+        };
+        let input = json!([rss, true, 101, [
+            {key: "a", name: "A", "lastUpdateTime": 50, "customOrder": 0},
+            {key: "b", name: "B", "lastUpdateTime": 51, "customOrder": 1,
+             "ruleContent": if rss {json!("body")} else {json!({"content":"body", "nextContentUrl":"a"})}}
+        ]]);
+        db.application("importSources", &serde_json::to_vec(&input)?)?;
+        let stored = db.call("rows", lookup, b"[]")?;
+        let rows: Vec<Vec<Value>> = serde_json::from_slice(&db.snapshot_versions(table, stored)?)?;
+        let as_object = |values: &[Value]| {
+            let mut item = json!({});
+            for (field, value) in rows[0].iter().zip(values) {
+                item[field.as_str().unwrap()] = value.clone();
+            }
+            item["enabled"] = true.into();
+            item
+        };
+        let mut batch = json!([
+            rss,
+            [[101, as_object(&rows[1])], [101, as_object(&rows[2])]]
+        ]);
+        if !rss {
+            batch[1][1][1]["ruleContent"] = json!({"nextContentUrl":"a", "content":"body"});
+        }
+        let remove = |db: &mut Store, payload: &Value| {
+            db.application("removeWebSources", payload.to_string().as_bytes())
+        };
+        for (field, value) in [
+            ("lastUpdateTime", json!(101)),
+            ("ruleContent", json!("other")),
+        ] {
+            let mut stale = batch.clone();
+            stale[1][1][1][field] = value;
+            assert!(remove(&mut db, &stale).is_err());
+        }
+        let mut wrong_revision = batch.clone();
+        wrong_revision[1][1][0] = 99.into();
+        assert!(remove(&mut db, &wrong_revision).is_err());
+        db.db
+            .execute(&format!("UPDATE {table} SET enabled=0 WHERE {key}='b'"), [])?;
+        assert!(remove(&mut db, &batch).is_err());
+        assert_eq!(db.import_versions(table, &[("a".into(), 101)])?, [50]);
+        batch[1][1][1]["enabled"] = false.into();
+        remove(&mut db, &batch)?;
+        let remaining: Vec<Vec<Value>> = serde_json::from_slice(&db.call("rows", lookup, b"[]")?)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(db.import_versions(table, &[("a".into(), 101)])?, [101]);
+    }
     Ok(())
 }
 
