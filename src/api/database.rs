@@ -22,6 +22,8 @@ pub(crate) use store::{ShelfQuery, Store};
 pub(crate) struct ImportOptions {
     pub credits: Option<[String; 2]>,
     pub charset: Option<String>,
+    #[serde(rename = "pdfTitleHidden")]
+    pub pdf_title_hidden: bool,
     pub groups: BTreeMap<i64, String>,
     #[serde(rename = "remoteRevision")]
     pub remote_revision: Option<i64>,

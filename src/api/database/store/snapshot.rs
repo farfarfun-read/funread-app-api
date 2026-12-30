@@ -118,6 +118,44 @@ pub(crate) struct Snapshot {
 }
 
 impl Store {
+    fn android_pdf_bookmarks(&self, bytes: Vec<u8>, hidden: bool) -> Result<Vec<u8>> {
+        // Only convert bookmarks tied to an actual per-page PDF row. Restored
+        // Android marks without an attached file are already in chapter units.
+        let mut query = self.db.prepare(
+            "SELECT m.time,c.[index] FROM bookmarks m
+             JOIN books b ON b.name=m.bookName AND b.author=m.bookAuthor
+             JOIN chapters c ON c.bookUrl=b.bookUrl AND c.[index]=m.chapterIndex
+             WHERE b.origin='loc_book' AND lower(b.bookUrl) LIKE '%.pdf' AND (b.type & 1024)=0
+             AND c.title=m.chapterName AND c.title='第 '||(c.[index]+1)||' 页'
+             AND NOT EXISTS(SELECT 1 FROM books other WHERE other.name=b.name
+             AND other.author=b.author AND other.bookUrl!=b.bookUrl)",
+        )?;
+        let pages = query
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        if pages.is_empty() {
+            return Ok(bytes);
+        }
+        let mut rows: Vec<Value> = serde_json::from_slice(&bytes)?;
+        for mark in &mut rows {
+            let Some(&page) = mark["time"].as_i64().and_then(|id| pages.get(&id)) else {
+                continue;
+            };
+            let chapter = page / super::local::PDF_CHAPTER_SIZE;
+            let offset = page % super::local::PDF_CHAPTER_SIZE;
+            let title = format!("分段_{chapter}");
+            let heading = if hidden || offset == 0 {
+                0
+            } else {
+                title.encode_utf16().count() + 1
+            };
+            mark["chapterIndex"] = chapter.into();
+            mark["chapterPos"] = (heading + offset).into();
+            mark["chapterName"] = title.into();
+        }
+        Ok(serde_json::to_vec(&rows)?)
+    }
+
     pub(crate) fn backup_root(&self) -> Result<PathBuf> {
         let file = Path::new(self.db.path().ok_or("书库已关闭")?);
         Ok(file.parent().ok_or("无效书库")?.join("backups"))
@@ -153,7 +191,18 @@ impl Store {
                 .prepare(&format!("SELECT * FROM [{table}]{filter}"))?;
             let bytes = Self::read_rows(&mut stmt, [], false)?;
             let (table, bytes) = if legacy {
-                android::export(table, &bytes)?
+                let (name, bytes) = android::export(table, &bytes)?;
+                if table == "bookmarks" {
+                    (
+                        name,
+                        self.android_pdf_bookmarks(
+                            bytes,
+                            settings["readConfig"][0]["titleMode"] == 2,
+                        )?,
+                    )
+                } else {
+                    (name, bytes)
+                }
             } else {
                 (table, bytes)
             };
@@ -667,6 +716,91 @@ fn android_zip_merges_online_books_skips_private_paths_and_ignores_secrets() -> 
             })?,
         23
     );
+    Ok(())
+}
+
+#[test]
+fn android_pdf_segments_restore_the_last_page_and_round_trip_only_matched_bookmarks() -> Result<()>
+{
+    use crate::api::database::ImportOptions;
+    for hidden in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(
+            root.path().join("funread.db").to_str().unwrap(),
+            true,
+            "zh_CN",
+            str::cmp,
+        )?;
+        let path = root.path().join("books/one/book.pdf");
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "%PDF-1.5")?;
+        let url = path.to_str().unwrap();
+        let pos = if hidden { 2 } else { 7 };
+        store.db.execute_batch(
+            "INSERT INTO books(bookUrl,name,origin,originName,type,totalChapterNum,durChapterIndex,durChapterTitle)
+             VALUES('pending-local:old','画册','loc_book','画册.pdf',264,3,2,'分段_2');
+             INSERT INTO bookmarks VALUES(101,'画册','',2,0,'分段_2','末尾','备注');
+             INSERT INTO bookmarks VALUES(102,'普通书','',2,4,'第二章','文本','');",
+        )?;
+        store
+            .db
+            .execute("UPDATE books SET durChapterPos=?", [pos])?;
+        store
+            .db
+            .execute("UPDATE bookmarks SET chapterPos=? WHERE time=101", [pos])?;
+        let attach = |count| {
+            Store::prepare_import(
+                url.into(),
+                "画册.pdf".into(),
+                200,
+                &[],
+                Some(count),
+                Some(["pending-local:old".into(), "画册".into(), String::new()]),
+                ImportOptions {
+                    pdf_title_hidden: hidden,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(attach(22)?(&mut store).is_err());
+        assert_eq!(
+            store.db.query_row(
+                "SELECT chapterIndex FROM bookmarks WHERE time=101",
+                [],
+                |r| r.get::<_, usize>(0)
+            )?,
+            2
+        );
+        attach(23)?(&mut store)?;
+        let saved:(usize,usize,String,usize,usize,String) = store.db.query_row(
+            "SELECT durChapterIndex,durChapterPos,durChapterTitle,chapterIndex,chapterPos,chapterName
+             FROM books,bookmarks WHERE time=101",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+        assert_eq!(saved, (22, 0, "第 23 页".into(), 22, 0, "第 23 页".into()));
+        let refresh = |n| serde_json::to_vec(&(url, format!("{url}#22"), "", n));
+        assert!(store.application("refreshText", &refresh(0)?).is_err());
+        assert!(store.application("refreshText", &refresh(22)?).is_err());
+        store.application("refreshText", &refresh(24)?)?;
+        let count: usize = store
+            .db
+            .query_row("SELECT totalChapterNum FROM books", [], |r| r.get(0))?;
+        assert_eq!(count, 24);
+        let settings =
+            serde_json::json!({"xml":"<map/>","readConfig":[{"titleMode":if hidden {2}else{0}}]});
+        let result: Value = serde_json::from_str(&store.snapshot(settings, true)?()?)?;
+        let (mut zip, _) =
+            Store::open_snapshot(&store.backup_root()?, result[0].as_str().unwrap())?;
+        let shelf: Vec<Value> = serde_json::from_reader(zip.by_name("bookshelf.json")?)?;
+        assert!(shelf.is_empty());
+        let marks: Vec<Value> = serde_json::from_reader(zip.by_name("bookmark.json")?)?;
+        let restored = marks.iter().find(|m| m["time"] == 101).unwrap();
+        assert_eq!(restored["chapterName"], "分段_2");
+        assert_eq!(restored["chapterIndex"], 2);
+        assert_eq!(restored["chapterPos"], pos);
+        let other = marks.iter().find(|m| m["time"] == 102).unwrap();
+        assert_eq!(other["chapterName"], "第二章");
+        assert_eq!(other["chapterPos"], 4);
+    }
     Ok(())
 }
 

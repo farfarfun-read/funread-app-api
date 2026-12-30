@@ -818,6 +818,41 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+pub(super) const PDF_CHAPTER_SIZE: usize = 10;
+
+// PdfFile.kt uses a zero-based group of ten images per chapter. Each image
+// occupies one UTF-16 unit after the optional heading in TextChapterLayout.
+fn pdf_progress(
+    count: usize,
+    index: usize,
+    title: Option<&str>,
+    pos: usize,
+    hidden: bool,
+) -> Result<usize> {
+    let Some(title) = title.filter(|s| s.starts_with("分段_")) else {
+        if index < count
+            && title.is_none_or(|s| s.is_empty() || s == format!("第 {} 页", index + 1))
+        {
+            return Ok(index);
+        }
+        return Err("无法定位原 PDF 页码，已保留原书".into());
+    };
+    if title != format!("分段_{index}") {
+        return Err("PDF 分段与目录位置不符，已保留原书".into());
+    }
+    let heading = if hidden {
+        0
+    } else {
+        title.encode_utf16().count() + 1
+    };
+    let offset = pos.saturating_sub(heading);
+    index
+        .checked_mul(PDF_CHAPTER_SIZE)
+        .and_then(|n| n.checked_add(offset))
+        .filter(|&page| offset < PDF_CHAPTER_SIZE && page < count)
+        .ok_or_else(|| "PDF 分段或进度越界，已保留原书".into())
+}
+
 pub(super) fn valid_archive_name(name: &str) -> bool {
     name.len() <= 2048
         && !name.contains(['/', '\\'])
@@ -1254,50 +1289,62 @@ impl Store {
                     // Preserve progress, bookmarks and groups when a saved file source is
                     // resolved. Never attach to a normal online book or discard chapters.
                     let web = options.web_file.as_ref();
-                    let (saved,title):(usize,Option<String>) = db.query_row(
-                        "SELECT durChapterIndex,durChapterTitle FROM books WHERE bookUrl=?1 AND name=?2 AND author=?3
+                    let (saved,title,pos):(usize,Option<String>,usize) = db.query_row(
+                        "SELECT durChapterIndex,durChapterTitle,durChapterPos FROM books WHERE bookUrl=?1 AND name=?2 AND author=?3
                          AND ((?5 IS NULL AND (origin='loc_book' OR (?4 AND origin GLOB 'webDav::*')))
                           OR (origin=?5 AND lastCheckTime=?6 AND (type & 1024)=0 AND (type=3 OR (type & 488) IN (128,136))
                               AND NOT EXISTS(SELECT 1 FROM chapters WHERE bookUrl=?1)))",
                         params![old,name,author,options.remote_revision.is_some(),web.map(|w| &w.origin),
-                            web.and_then(|w| w.saved_revision)], |r| Ok((r.get(0)?,r.get(1)?)))?;
-                    let locate = |index: usize, title: Option<&str>| -> Result<usize> {
-                        if let Some(title) = title.filter(|v| !v.trim().is_empty())
-                            && let Some((i, _)) = dir
-                                .chapters
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, entry)| entry.title.trim() == title.trim())
-                                .min_by_key(|(i, _)| i.abs_diff(index))
-                        {
-                            return Ok(i);
-                        }
-                        if index < dir.chapters.len() {
-                            return Ok(index);
-                        }
-                        Err("所选文件缺少进度或书签对应的章节，已保留原书".into())
-                    };
-                    let position = locate(saved, title.as_deref())?;
-                    let mut marks=db.prepare("SELECT time,chapterIndex,chapterName FROM bookmarks WHERE bookName=? AND bookAuthor=?")?;
+                            web.and_then(|w| w.saved_revision)], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                    let pdf = extension(Path::new(&url)) == "pdf";
+                    let locate =
+                        |index: usize, title: Option<&str>, position: usize| -> Result<usize> {
+                            if pdf {
+                                return pdf_progress(
+                                    dir.chapters.len(),
+                                    index,
+                                    title,
+                                    position,
+                                    options.pdf_title_hidden,
+                                );
+                            }
+                            if let Some(title) = title.filter(|v| !v.trim().is_empty())
+                                && let Some((i, _)) = dir
+                                    .chapters
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, entry)| entry.title.trim() == title.trim())
+                                    .min_by_key(|(i, _)| i.abs_diff(index))
+                            {
+                                return Ok(i);
+                            }
+                            if index < dir.chapters.len() {
+                                return Ok(index);
+                            }
+                            Err("所选文件缺少进度或书签对应的章节，已保留原书".into())
+                        };
+                    let position = locate(saved, title.as_deref(), pos)?;
+                    let mut marks=db.prepare("SELECT time,chapterIndex,chapterName,chapterPos FROM bookmarks WHERE bookName=? AND bookAuthor=?")?;
                     let records = marks
                         .query_map((name, author), |r| {
                             Ok((
                                 r.get::<_, i64>(0)?,
                                 r.get::<_, usize>(1)?,
                                 r.get::<_, String>(2)?,
+                                r.get::<_, usize>(3)?,
                             ))
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
-                    for (time, index, title) in records {
-                        let dest = locate(index, Some(&title))?;
+                    for (time, index, title, offset) in records {
+                        let dest = locate(index, Some(&title), offset)?;
                         db.execute(
-                            "UPDATE bookmarks SET chapterIndex=?,chapterName=? WHERE time=?",
-                            params![dest, dir.chapters[dest].title, time],
+                            "UPDATE bookmarks SET chapterIndex=?,chapterName=?,chapterPos=? WHERE time=?",
+                            params![dest, dir.chapters[dest].title, if pdf {0} else {offset},time],
                         )?;
                     }
                     db.execute("DELETE FROM chapters WHERE bookUrl=?", [old])?;
-                    db.execute("UPDATE books SET bookUrl=?,originName=?,origin='loc_book',type=264 | (type & 512),totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=? WHERE bookUrl=?",
-                        params![url,filename,dir.chapters.len(),position,dir.chapters[position].title,dir.chapters.last().map(|r|&r.title),now,old])?;
+                    db.execute("UPDATE books SET bookUrl=?,originName=?,origin='loc_book',type=264 | (type & 512),totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=?,durChapterPos=? WHERE bookUrl=?",
+                        params![url,filename,dir.chapters.len(),position,dir.chapters[position].title,dir.chapters.last().map(|r|&r.title),now,if pdf {0} else {pos},old])?;
                     if let Some(web) = web {
                         db.execute("UPDATE books SET canUpdate=0,tocUrl='',variable=NULL,
                             intro=coalesce(nullif(?,''),intro),coverUrl=coalesce(nullif(?,''),coverUrl) WHERE bookUrl=?",
@@ -1387,7 +1434,13 @@ impl Store {
 
     // Structured books have no stable byte ranges. Only carry chapter keys to
     // an unambiguous match, since local edits and title options use those keys.
-    fn refresh_local(&self, url: &str, key: &str, rule: &str) -> Result<usize> {
+    fn refresh_local(
+        &self,
+        url: &str,
+        key: &str,
+        rule: &str,
+        pages: Option<usize>,
+    ) -> Result<usize> {
         let db = &self.db;
         let (name, author, filename, saved, pos, title, charset, split) = db.query_row(
             "SELECT name,author,originName,durChapterIndex,durChapterPos,durChapterTitle,charset,
@@ -1465,7 +1518,7 @@ impl Store {
                     )?
                 }
             }
-            _ => Directory::read(path, &filename, &[], None, &ImportOptions::default())?,
+            _ => Directory::read(path, &filename, &[], pages, &ImportOptions::default())?,
         };
         let chapters = &mut dir.chapters;
         if chapters.is_empty()
@@ -1595,6 +1648,9 @@ impl Store {
     }
 
     pub(super) fn reindex_text(&self, input: &[u8], action: &str) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Request(String, String, String, #[serde(default)] Option<usize>);
+        let mut pages = None;
         let change_charset = action == "changeCharset";
         let (url, key, value): (String, String, String) = if action == "splitLongChapter" {
             let (url, key, split): (String, String, bool) = serde_json::from_slice(input)?;
@@ -1605,6 +1661,10 @@ impl Store {
                 params![split.to_string(), url],
                 |r| r.get(0),
             )?;
+            (url, key, rule)
+        } else if action == "refreshText" {
+            let Request(url, key, rule, count) = serde_json::from_slice(input)?;
+            pages = count;
             (url, key, rule)
         } else {
             serde_json::from_slice(input)?
@@ -1638,8 +1698,8 @@ impl Store {
             )?;
             match format.as_str() {
                 "txt" | "md" if !key.is_empty() && modified <= latest => (),
-                "txt" | "md" | "epub" | "umd" | "mobi" | "azw" | "azw3" => {
-                    return self.refresh_local(&url, &key, &value);
+                "txt" | "md" | "epub" | "umd" | "mobi" | "azw" | "azw3" | "pdf" => {
+                    return self.refresh_local(&url, &key, &value, pages);
                 }
                 _ => return Err("此格式不支持刷新目录".into()),
             }
