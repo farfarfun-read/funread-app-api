@@ -243,9 +243,7 @@ impl Store {
         {
             return Err("仅首次加载目录可补全书籍资料".into());
         }
-        if shelf
-            && (!previous.is_null() || !entries.is_empty() || book.from_explore || book.reverse_toc)
-        {
+        if shelf && (!previous.is_null() || !entries.is_empty() || book.from_explore) {
             return Err("书架导入只能新增书籍资料".into());
         }
         let file = source_type == 3;
@@ -359,9 +357,6 @@ impl Store {
                 variable=CASE WHEN origin=? THEN variable ELSE NULL END WHERE bookUrl=?",
                 params![url,book.origin,origin_name,book.toc_url,book.intro,book.cover_url,kind | (original & books::TEMPORARY),book.author,entries.len(),position,entries[position].title,entries.last().map(|c|&c.title),now,now,book.kind,book.word_count,book.origin,old])?;
         } else if let Some(old) = previous.as_i64() {
-            if self.reversed_toc(url)? != book.reverse_toc {
-                entries.reverse();
-            }
             if action == "autoRefresh"
                 && !self
                     .db
@@ -395,13 +390,18 @@ impl Store {
                 validate_book_variable(variable.as_deref())?;
                 if book.toc_url.trim().is_empty() || self.db.execute(
                     "UPDATE books SET intro=coalesce(nullif(?1,''),intro),coverUrl=coalesce(nullif(?2,''),coverUrl),
-                     kind=coalesce(nullif(?3,''),kind),wordCount=coalesce(nullif(?4,''),wordCount),variable=?5
+                     kind=coalesce(nullif(?3,''),kind),wordCount=coalesce(nullif(?4,''),wordCount),variable=?5,
+                     readConfig=coalesce(readConfig,?10)
                      WHERE bookUrl=?6 AND name=?7 AND author=?8 AND coalesce(variable,'')=?9
                      AND tocUrl='' AND totalChapterNum=0 AND NOT EXISTS(SELECT 1 FROM chapters WHERE bookUrl=?6)",
-                    params![book.intro,book.cover_url,book.kind,book.word_count,variable,url,book.name,book.author,initial],
+                    params![book.intro,book.cover_url,book.kind,book.word_count,variable,url,book.name,book.author,initial,
+                        book.reverse_toc.then_some(r#"{"reverseToc":true}"#)],
                 )? != 1 {
                     return Err("书籍资料已变更，请重新打开".into());
                 }
+            }
+            if self.reversed_toc(url)? != book.reverse_toc {
+                entries.reverse();
             }
             let mut edited = self
                 .db
@@ -643,6 +643,55 @@ fn first_shelf_directory_updates_source_metadata_only_and_rolls_back_stale_or_in
         db.application("autoRefresh", &serde_json::to_vec(&replay)?)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn imported_directory_respects_initial_reverse_and_preserves_a_local_choice() -> Result<()> {
+    use serde_json::json;
+    for (via_url, manual) in [(true, false), (false, false), (false, true)] {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        db.application(
+            "importSources",
+            &serde_json::to_vec(&json!(
+                [false,false,7,[{"bookSourceUrl":"s","bookSourceName":"书源"}]]
+            ))?,
+        )?;
+        let mut book = json!({"bookUrl":"url","origin":"s","name":"山河","author":"林舟",
+            "tocUrl":if via_url {"toc"} else {""},"reverseToc":via_url});
+        db.application(
+            "addShelfBook",
+            &serde_json::to_vec(&json!([book, [], 7, null, 8]))?,
+        )?;
+        if manual {
+            db.db
+                .execute(r#"UPDATE books SET readConfig='{"reverseToc":false}'"#, [])?;
+        }
+        book["tocUrl"] = json!("toc");
+        book["reverseToc"] = json!(!via_url);
+        if !via_url {
+            book["initialVariable"] = json!("");
+        }
+        let row =
+            |title: &str| json!({"title":title,"url":title,"vip":false,"volume":false,"pay":false});
+        let mut chapters = vec![row("一"), row("二")];
+        if !via_url {
+            chapters.reverse();
+        }
+        db.application(
+            "onlineBook",
+            &serde_json::to_vec(&json!([book, chapters, 7, 8, 9]))?,
+        )?;
+        assert_eq!(db.reversed_toc("url")?, !manual);
+        assert_eq!(
+            db.db
+                .query_row("SELECT title FROM chapters WHERE [index]=0", [], |r| r
+                    .get::<_, String>(
+                    0
+                ))?,
+            if manual { "一" } else { "二" }
+        );
+    }
     Ok(())
 }
 
