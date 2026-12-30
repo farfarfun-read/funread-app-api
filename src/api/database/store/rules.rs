@@ -73,6 +73,8 @@ impl Store {
                 name: String,
                 rule: String,
                 example: Option<String>,
+                #[serde(rename = "serialNumber")]
+                order: Option<i32>,
             }
             let (original, row): (Option<i64>, Draft) = serde_json::from_slice(input)?;
             if row.name.is_empty() {
@@ -100,7 +102,14 @@ impl Store {
             } else {
                 self.db.execute(
                     &sql["txtTocRules.insert"],
-                    (row.id, row.name, row.rule, row.example, -1, true),
+                    (
+                        row.id,
+                        row.name,
+                        row.rule,
+                        row.example,
+                        row.order.unwrap_or(-1),
+                        true,
+                    ),
                 )?;
             }
         } else {
@@ -110,6 +119,7 @@ impl Store {
                 name: String,
                 url_rule: String,
                 show_rule: String,
+                sort_number: Option<i32>,
             }
             let (original, row): (Option<String>, Draft) = serde_json::from_slice(input)?;
             let mut lookup = self.db.prepare_cached(&sql["DictRule.getByName"])?;
@@ -124,7 +134,13 @@ impl Store {
                 check(false, false, false, occupied)?;
                 self.db.execute(
                     &sql["dictRules.insert"],
-                    (row.name, row.url_rule, row.show_rule, true, 0),
+                    (
+                        row.name,
+                        row.url_rule,
+                        row.show_rule,
+                        true,
+                        row.sort_number.unwrap_or(0),
+                    ),
                 )?;
             }
         }
@@ -346,11 +362,23 @@ impl Store {
                 #[derive(serde::Deserialize)]
                 #[serde(tag = "action", rename_all = "camelCase")]
                 enum Edit {
-                    Enable { ids: Vec<String>, enabled: bool },
-                    Delete { ids: Vec<String> },
-                    Move { orders: HashMap<String, i32> },
-                    Top { id: i64 },
-                    Bottom { id: i64 },
+                    Enable {
+                        ids: Vec<String>,
+                        enabled: bool,
+                    },
+                    Delete {
+                        ids: Vec<String>,
+                    },
+                    Move {
+                        orders: HashMap<String, i32>,
+                        expected: Option<Vec<(String, i32)>>,
+                    },
+                    Top {
+                        id: i64,
+                    },
+                    Bottom {
+                        id: i64,
+                    },
                 }
                 let (action,): (Edit,) = serde_json::from_slice(input)?;
                 let toc = key == "txtTocRules";
@@ -379,7 +407,32 @@ impl Store {
                             stmt.execute([id(s)?])?;
                         }
                     }
-                    Edit::Move { orders } => {
+                    Edit::Move { orders, expected } => {
+                        if let Some(expected) = expected {
+                            // The embedded rule list still sends only "orders". A standalone
+                            // drag includes its original order so a late drop cannot overwrite
+                            // an intervening move, insertion, or deletion.
+                            let sql = &self.catalog.queries[&format!("{table}.all")];
+                            let mut stmt = self.db.prepare_cached(sql)?;
+                            let mut rows = stmt.query([])?;
+                            let stale = "规则顺序已变更，请重新排序";
+                            for (key, order) in expected {
+                                let row = rows.next()?.ok_or(stale)?;
+                                let same = if toc {
+                                    row.get::<_, i64>("id")?.to_string() == key
+                                        && row.get::<_, i32>("serialNumber")? == order
+                                } else {
+                                    row.get::<_, String>("name")? == key
+                                        && row.get::<_, i32>("sortNumber")? == order
+                                };
+                                if !same {
+                                    return Err(stale.into());
+                                }
+                            }
+                            if rows.next()?.is_some() {
+                                return Err(stale.into());
+                            }
+                        }
                         let changes = orders
                             .into_iter()
                             .map(|(s, order)| Ok((id(s)?, order)))
@@ -654,6 +707,49 @@ mod tests {
             assert!(s.call("rules", key, input).is_err());
             s.call("rollback", "", &[])?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn new_rule_imports_keep_android_order_fields_and_defaults() -> Result<()> {
+        let mut s = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        s.application(
+            "importRules",
+            br#"["txtRule",[{"name":"a","rule":"a","serialNumber":37},{"name":"b","rule":"b"}],1]"#,
+        )?;
+        s.application("importRules", br#"["dictRule",[{"name":"c","urlRule":"u","showRule":"s","sortNumber":-42},{"name":"d","urlRule":"v","showRule":"t"}],1]"#)?;
+        let toc: Value = serde_json::from_str(&s.rule_list(true, None)?)?;
+        let dict: Value = serde_json::from_str(&s.rule_list(false, None)?)?;
+        assert_eq!(toc[0]["order"], -1);
+        assert_eq!(toc[1]["order"], 37);
+        assert_eq!(dict[0]["order"], -42);
+        assert_eq!(dict[1]["order"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_rule_drag_detects_stale_toc_and_dictionary_rows() -> Result<()> {
+        let mut s = Store::open(":memory:", false, "zh_CN", str::cmp)?;
+        s.db.execute_batch(
+            "INSERT INTO txtTocRules VALUES (-9223372036854775808,'A','r',null,-8,1),(2,'B','s',null,7,0);
+             INSERT INTO dictRules VALUES ('雪','u','s',1,-3),('山','u','s',1,3)",
+        )?;
+        let toc = br#"[{"action":"move","expected":[["-9223372036854775808",-8],["2",7]],"orders":{"2":1,"-9223372036854775808":2}}]"#;
+        s.application("txtTocRules", toc)?;
+        assert!(s.application("txtTocRules", toc).is_err());
+        let list: Value = serde_json::from_str(&s.rule_list(true, None)?)?;
+        assert_eq!(list[0]["id"], "2");
+        assert_eq!(list[1]["order"], 2);
+        let dict =
+            r#"[{"action":"move","expected":[["雪",-3],["山",3]],"orders":{"山":-3,"雪":3}}]"#;
+        s.db.execute("INSERT INTO dictRules VALUES ('雨','u','s',1,5)", [])?;
+        assert!(s.application("dictRules", dict.as_bytes()).is_err());
+        s.db.execute("DELETE FROM dictRules WHERE name='雨'", [])?;
+        s.application("dictRules", dict.as_bytes())?;
+        assert!(s.application("dictRules", dict.as_bytes()).is_err());
+        let list: Value = serde_json::from_str(&s.rule_list(false, None)?)?;
+        assert_eq!(list[0]["name"], "山");
+        assert_eq!(list[1]["order"], 3);
         Ok(())
     }
 
