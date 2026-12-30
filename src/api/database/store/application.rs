@@ -873,30 +873,7 @@ impl Store {
                 }
                 count
             }
-            "progress" => {
-                let (url, source, kind, chapter, index, pos, time): (
-                    String,
-                    String,
-                    i32,
-                    String,
-                    i32,
-                    i32,
-                    i64,
-                ) = serde_json::from_slice(input)?;
-                let title: String = self.db.query_row(
-                    "SELECT title FROM chapters WHERE bookUrl=? AND [index]=? AND url=?",
-                    params![url, index, chapter],
-                    |r| r.get(0),
-                )?;
-                let count = self.db.execute(
-                    &queries["Book.saveReaderProgress"],
-                    params![time, index, pos, title, url, source, kind & 504, chapter],
-                )?;
-                if count != 1 {
-                    return Err("阅读进度或目录已变更".into());
-                }
-                count
-            }
+            "progress" => self.save_progress(input)?,
             "clearRecords" | "clearHistory" | "clearRssHistory" | "clearFavorites" => {
                 let []: [Value; 0] = serde_json::from_slice(input)?;
                 let key = match action {

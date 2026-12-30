@@ -3,6 +3,50 @@ use crate::api::{books, chapters, progress};
 use rusqlite::params;
 
 impl Store {
+    pub(super) fn save_progress(&self, args: &[u8]) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Progress(
+            String,
+            String,
+            i32,
+            String,
+            i32,
+            i32,
+            i64,
+            #[serde(default)] Option<i32>,
+        );
+        let Progress(url, source, kind, chapter, index, pos, time, duration) =
+            serde_json::from_slice(args)?;
+        let (title, track): (String, bool) = self.db.query_row(
+            "SELECT title, isVolume=0 AND [start] IS NULL FROM chapters WHERE bookUrl=? AND [index]=? AND url=?",
+            params![url, index, chapter],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let queries = &self.catalog.queries;
+        let count = self.db.execute(
+            &queries["Book.saveReaderProgress"],
+            params![time, index, pos, title, url, source, kind & 504, chapter],
+        )?;
+        if count != 1 {
+            return Err("阅读进度或目录已变更".into());
+        }
+        // The same column stores byte offsets for text files. Only online audio
+        // tracks can supply a duration, in the transaction that saved progress.
+        if let Some(ms) = duration {
+            if !track || kind & books::MEDIA_AND_LOCAL != books::source_type(1, false) || ms <= 0 {
+                return Err("音频章节或时长无效".into());
+            }
+            if self.db.execute(
+                &queries["BookChapter.setAudioDuration"],
+                params![ms, url, index, chapter, ms],
+            )? != 1
+            {
+                return Err("音频章节已变更".into());
+            }
+        }
+        Ok(count)
+    }
+
     pub(super) fn book_simulation(&self, args: &[u8]) -> Result<usize> {
         #[derive(serde::Deserialize)]
         struct Form {
@@ -149,7 +193,7 @@ impl Store {
         } else {
             saved
         };
-        let simulated = matches!(mode, "text" | "manga");
+        let simulated = matches!(mode, "text" | "manga" | "audio");
         let limit = if simulated {
             visible = visible.clamp(0, count);
             visible
@@ -189,6 +233,50 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn audio_duration_follows_valid_progress_and_never_overwrites_text_ranges() -> Result<()> {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        db.db.execute_batch(
+            "INSERT INTO books(bookUrl,name,origin,type,durChapterTime) VALUES
+             ('a','audio','src',32,0),('t','text','loc_book',264,0),('c','comic','src',64,0);
+             INSERT INTO chapters(url,title,isVolume,baseUrl,bookUrl,[index],isVip,isPay,[start],[end]) VALUES
+             ('track','A',0,'','a',0,0,0,NULL,NULL),('vol','V',1,'','a',1,0,0,NULL,NULL),
+             ('chapter','T',0,'','t',0,0,0,64,4096),('page','C',0,'','c',0,0,0,NULL,NULL);",
+        )?;
+        db.application("progress", br#"["a","src",32,"track",0,100,40,7523]"#)?;
+        db.application("progress", br#"["a","src",32,"track",0,201,41]"#)?;
+        for invalid in [
+            r#"["a","src",32,"track",0,100,38,999]"#,
+            r#"["a","src",32,"track",0,100,45,-1]"#,
+            r#"["a","src",32,"track",0,100,45,0]"#,
+            r#"["a","src",32,"vol",1,0,45,999]"#,
+            r#"["a","src",32,"old",0,100,45,999]"#,
+            r#"["t","loc_book",264,"chapter",0,100,45,999]"#,
+            r#"["t","loc_book",32,"chapter",0,100,45,999]"#,
+            r#"["c","src",64,"page",0,100,45,999]"#,
+        ] {
+            assert!(db.application("progress", invalid.as_bytes()).is_err());
+        }
+        let saved = |url| {
+            db.db.query_row(
+                "SELECT b.durChapterTime,b.durChapterPos,c.[end] FROM books b JOIN chapters c
+                 ON c.bookUrl=b.bookUrl AND c.[index]=0 WHERE b.bookUrl=?",
+                [url],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+        };
+        assert_eq!(saved("a")?, (41, 201, Some(7523)));
+        assert_eq!(saved("t")?, (0, 0, Some(4096)));
+        assert_eq!(saved("c")?, (0, 0, None));
+        Ok(())
+    }
 
     #[test]
     fn simulation_checks_book_date_and_fields_and_keeps_other_options() -> Result<()> {
@@ -457,6 +545,12 @@ mod tests {
             &comic.as_array().unwrap()[..4],
             &limited.as_array().unwrap()[..4]
         );
+        let audio = load(&mut db, "audio", "雪", Some(1))?;
+        assert_eq!(
+            &audio.as_array().unwrap()[..4],
+            &limited.as_array().unwrap()[..4]
+        );
+        assert_eq!(audio[6][1][0], "one");
         assert_eq!(load(&mut db, "cache", "雪", None)?[1], 1);
         Ok(())
     }
