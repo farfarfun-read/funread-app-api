@@ -21,6 +21,98 @@ fn speech_choice(s: &str) -> bool {
 }
 
 impl Store {
+    pub(super) fn import_id_column(table: &str) -> Option<&'static str> {
+        match table {
+            "book_sources" => Some("bookSourceUrl"),
+            "rssSources" => Some("sourceUrl"),
+            "httpTTS" => Some("id"),
+            _ => None,
+        }
+    }
+
+    // lastUpdateTime is also the local revision used by sessions and in-flight requests.
+    // Never accept an external timestamp as that revision. Keep only the current publication
+    // time, matched to the exact revision written in the same transaction.
+    pub(super) fn set_import_version(
+        &self,
+        table: &str,
+        key: &str,
+        revision: i64,
+        published: Option<&Value>,
+    ) -> Result<()> {
+        let key = format!("importVersion:{table}:{key}");
+        let time = published.and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+        if let Some(time) = time.filter(|&t| t >= 0 && t != revision) {
+            self.db
+                .prepare_cached("INSERT OR REPLACE INTO caches(key,value,deadline) VALUES(?,?,0)")?
+                .execute((key, serde_json::to_string(&(revision, time))?))?;
+        } else {
+            self.db
+                .prepare_cached("DELETE FROM caches WHERE key=?")?
+                .execute([key])?;
+        }
+        Ok(())
+    }
+
+    fn import_versions(&self, table: &str, rows: &[(String, i64)]) -> Result<Vec<i64>> {
+        if Self::import_id_column(table).is_none() {
+            return Err("来源类型无效".into());
+        }
+        let mut query = self.db.prepare_cached(
+            "SELECT value FROM caches WHERE key=? AND deadline=0
+             AND typeof(value)='text' AND length(CAST(value AS BLOB))<=64",
+        )?;
+        rows.iter()
+            .map(|(key, revision)| {
+                let saved: Option<String> = query
+                    .query_row([format!("importVersion:{table}:{key}")], |row| row.get(0))
+                    .optional()?;
+                let published = saved
+                    .and_then(|s| serde_json::from_str::<(i64, i64)>(&s).ok())
+                    .filter(|(local, time)| local == revision && *time >= 0);
+                let time = published.map_or(*revision, |(_, time)| time);
+                // Earlier Flutter builds used microseconds for speech-engine edits and exports.
+                Ok(if table == "httpTTS" && time >= 1_000_000_000_000_000 {
+                    time / 1000
+                } else {
+                    time
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn snapshot_versions(&self, table: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let Some(key) = Self::import_id_column(table) else {
+            return Ok(bytes);
+        };
+        let mut data: Vec<Vec<Value>> = serde_json::from_slice(&bytes)?;
+        let Some((names, rows)) = data.split_first_mut() else {
+            return Ok(bytes);
+        };
+        let column = |name: &str| {
+            names
+                .iter()
+                .position(|field| field == name)
+                .ok_or("来源字段缺失")
+        };
+        let id = column(key)?;
+        let time = column("lastUpdateTime")?;
+        let keys = rows
+            .iter()
+            .map(|row| {
+                let key = row[id]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| row[id].to_string());
+                (key, row[time].as_i64().unwrap_or_default())
+            })
+            .collect::<Vec<_>>();
+        for (row, version) in rows.iter_mut().zip(self.import_versions(table, &keys)?) {
+            row[time] = version.into();
+        }
+        Ok(serde_json::to_vec(&data)?)
+    }
+
     pub(crate) fn application(&mut self, action: &str, input: &[u8]) -> Result<String> {
         let lookup = match action {
             "groups" => "BookGroup.show",
@@ -68,6 +160,10 @@ impl Store {
                 "replacements" => self.all_replacements()?,
                 "sourceGroups" => {
                     serde_json::to_vec(&self.source_groups(serde_json::from_slice(input)?)?)?
+                }
+                "importVersions" => {
+                    let (table, rows): (&str, Vec<(String, i64)>) = serde_json::from_slice(input)?;
+                    serde_json::to_vec(&self.import_versions(table, &rows)?)?
                 }
                 "searchSources" => self.search_sources(serde_json::from_slice(input)?)?,
                 "cachedMedia" => self.media_list(input)?,
@@ -448,7 +544,7 @@ impl Store {
                 };
                 let mut query = self.db.prepare_cached(sql)?;
                 let mut drafts = Vec::with_capacity(rows.len());
-                for (base, draft) in rows {
+                for (base, mut draft) in rows {
                     let url = draft[key].as_str().ok_or("缺少来源地址")?;
                     if base.is_null() {
                         if query.exists([url])? {
@@ -481,8 +577,17 @@ impl Store {
                             base["lastUpdateTime"]
                                 .as_i64()
                                 .unwrap_or_default()
-                                .saturating_add(1),
+                                .checked_add(1)
+                                .ok_or("来源版本无效")?,
                         );
+                    }
+                    if action == "editSource" {
+                        draft
+                            .as_object_mut()
+                            .ok_or("来源格式无效")?
+                            .remove("lastUpdateTime");
+                    } else if draft["lastUpdateTime"].is_null() {
+                        draft["lastUpdateTime"] = 0.into();
                     }
                     drafts.push(draft);
                 }
@@ -510,11 +615,13 @@ impl Store {
                     .as_str()
                     .filter(|s| s.starts_with("https://"))
                     .ok_or("语音服务需要 HTTPS 地址")?;
+                let now = now.max(revision.checked_add(1).ok_or("语音服务版本无效")?);
                 let count=self.db.execute("UPDATE httpTTS SET name=?,url=?,contentType=?,header=?,jsLib=?,lastUpdateTime=? WHERE id=? AND lastUpdateTime=?",
                     params![name,url,draft["contentType"].as_str(),draft["header"].as_str(),draft["jsLib"].as_str(),now,id,revision])?;
                 if count != 1 {
                     return Err("语音服务已变更".into());
                 }
+                self.set_import_version("httpTTS", &id.to_string(), now, None)?;
                 count
             }
             "deleteSpeech" => {
@@ -526,6 +633,7 @@ impl Store {
                 if count != 1 {
                     return Err("语音服务已变更".into());
                 }
+                self.set_import_version("httpTTS", &id.to_string(), revision, None)?;
                 count
             }
             "importRules" | "reviewRules" => {
@@ -624,7 +732,12 @@ impl Store {
                             if !base.is_null() && (base["id"] != id || revision.is_none()) {
                                 return Err("无效的语音服务版本".into());
                             }
-                            let version = time.max(revision.unwrap_or_default().saturating_add(1));
+                            let version = time.max(
+                                revision
+                                    .unwrap_or_default()
+                                    .checked_add(1)
+                                    .ok_or("语音服务版本无效")?,
+                            );
                             let fields = params![
                                 id,
                                 name,
@@ -648,6 +761,12 @@ impl Store {
                             if changed != 1 {
                                 return Err("语音服务已变更".into());
                             }
+                            self.set_import_version(
+                                "httpTTS",
+                                &id.to_string(),
+                                version,
+                                row.get("lastUpdateTime"),
+                            )?;
                         }
                         _ => return Err("未知规则类型".into()),
                     }
@@ -1120,6 +1239,78 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
         serde_json::from_str::<Value>(&saved)?,
         serde_json::json!({"useReplaceRule":false,"reSegment":true,"imageStyle":"SINGLE","pageAnim":0})
     );
+    Ok(())
+}
+
+#[test]
+fn published_source_times_follow_commits_and_not_stale_or_deleted_revisions() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let first = json!({"bookSourceUrl":"a","bookSourceName":"A","lastUpdateTime":"42"});
+    let rss = json!({"sourceUrl":"a","sourceName":"R","lastUpdateTime":64});
+    let add = json!([false, [[null, first]], 101]);
+    db.application("reviewSources", &serde_json::to_vec(&add)?)?;
+    db.application(
+        "reviewSources",
+        &serde_json::to_vec(&json!([true, [[null, rss]], 101]))?,
+    )?;
+    let versions =
+        |store: &Store, kind: &str| store.import_versions(kind, &[("a".to_owned(), 101)]);
+    assert_eq!(versions(&db, "book_sources")?, [42]);
+    assert_eq!(versions(&db, "rssSources")?, [64]);
+    assert_eq!(
+        db.import_versions("book_sources", &[("a".into(), 102)])?,
+        [102]
+    );
+    let ignored = json!([false, false, 321, [first]]);
+    db.application("importSources", &serde_json::to_vec(&ignored)?)?;
+    let failure = json!([false, true, 322, [first, {"bookSourceUrl":"b"}]]);
+    assert!(
+        db.application("importSources", &serde_json::to_vec(&failure)?)
+            .is_err()
+    );
+    assert_eq!(versions(&db, "book_sources")?, [42]);
+    assert!(db.source_for_result("a", 42, false).is_err());
+    assert_eq!(db.source_for_result("a", 101, false)?.0, "A");
+    db.application("removeSources", br#"[true,["a"]]"#)?;
+    assert_eq!(versions(&db, "book_sources")?, [101]);
+    assert_eq!(versions(&db, "rssSources")?, [64]);
+    db.application(
+        "reviewSources",
+        br#"[false,[[null,{"bookSourceUrl":"a","bookSourceName":"NEW"}]],101]"#,
+    )?;
+    assert_eq!(versions(&db, "book_sources")?, [0]);
+    db.db.execute(
+        "UPDATE caches SET value='bad' WHERE key='importVersion:book_sources:a'",
+        [],
+    )?;
+    assert_eq!(versions(&db, "book_sources")?, [101]);
+    db.db.execute("DELETE FROM caches", [])?;
+    assert_eq!(versions(&db, "rssSources")?, [101]);
+    Ok(())
+}
+
+#[test]
+fn speech_import_compares_milliseconds_and_keeps_revision_checks() -> Result<()> {
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let revision = 1_750_000_000_000_500_i64;
+    let times = |store: &Store, time| store.import_versions("httpTTS", &[("7".to_owned(), time)]);
+    assert_eq!(times(&db, revision)?, [1_750_000_000_000]);
+    assert_eq!(times(&db, 1_750_000_000_000)?, [1_750_000_000_000]);
+    db.application("reviewRules", br#"["httpTts",[[null,{"id":7,"name":"A","url":"https://a","lastUpdateTime":55}]],1750000000000500]"#)?;
+    assert_eq!(times(&db, revision)?, [55]);
+    assert!(db.application("deleteSpeech", b"[7,55]").is_err());
+    assert_eq!(times(&db, revision)?, [55]);
+    db.application(
+        "editSpeech",
+        br#"[7,1750000000000500,{"name":"B","url":"https://b"},1750000000000500]"#,
+    )?;
+    assert!(
+        db.application("deleteSpeech", b"[7,1750000000000500]")
+            .is_err()
+    );
+    assert_eq!(times(&db, revision)?, [1_750_000_000_000]);
+    db.application("deleteSpeech", b"[7,1750000000000501]")?;
     Ok(())
 }
 

@@ -163,6 +163,12 @@ impl Store {
                 return Err("无效的来源地址".into());
             }
             remove.execute([&url])?;
+            self.set_import_version(
+                if books { "book_sources" } else { "rssSources" },
+                &url,
+                0,
+                None,
+            )?;
             if !books {
                 articles.execute([&url])?;
             }

@@ -105,7 +105,11 @@ impl Store {
                 };
                 values.push(value);
             }
-            changed += insert.execute(params_from_iter(arguments(values)?))?;
+            let inserted = insert.execute(params_from_iter(arguments(values)?))?;
+            if inserted == 1 {
+                self.set_import_version(table, url, now, row.get("lastUpdateTime"))?;
+            }
+            changed += inserted;
         }
         Ok(changed)
     }

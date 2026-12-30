@@ -183,6 +183,7 @@ impl Store {
                 .db
                 .prepare(&format!("SELECT * FROM [{table}]{filter}"))?;
             let bytes = Self::read_rows(&mut stmt, [], false)?;
+            let bytes = self.snapshot_versions(table, bytes)?;
             let (table, bytes) = if legacy {
                 let (name, bytes) = android::export(table, &bytes)?;
                 if table == "bookmarks" {
@@ -467,6 +468,10 @@ impl Store {
         let mut accepted = HashSet::new();
         let mut restore = || -> Result<()> {
             let mut groups = 0i64;
+            let now: i64 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?;
             for &table in TABLES {
                 let Some(rows) = snapshot.data.remove(table) else {
                     continue;
@@ -486,12 +491,28 @@ impl Store {
                     self.catalog.queries[&format!("{table}.insert")].replacen("OR REPLACE", "", 1)
                         + " ON CONFLICT DO NOTHING";
                 let mut stmt = self.db.prepare_cached(&sql)?;
+                let versioned = match Self::import_id_column(table) {
+                    Some(key) => Some((index(names, key)?, index(names, "lastUpdateTime")?)),
+                    None => None,
+                };
                 for values in rows.iter().skip(1) {
                     if values.len() != names.len() {
                         return Err("备份行长度无效".into());
                     }
                     let mut row = values.clone();
-                    if table == "book_groups" {
+                    if let Some((id, stamp)) = versioned {
+                        // A backup carries a publication time, not a local session revision.
+                        let key = row[id]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| row[id].to_string());
+                        let version = now + i64::from(row[stamp] == now);
+                        row[stamp] = version.into();
+                        if stmt.execute(params_from_iter(arguments(row)?))? == 1 {
+                            self.set_import_version(table, &key, version, Some(&values[stamp]))?;
+                        }
+                        continue;
+                    } else if table == "book_groups" {
                         let id = row[index(names, "groupId")?].as_i64().ok_or("分组无效")?;
                         let name = field(&row, index(names, "groupName")?)?;
                         let clash:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM book_groups WHERE groupId=?1 AND groupName!=?2)",(id,name),|r|r.get(0))?;
