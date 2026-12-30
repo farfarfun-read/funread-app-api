@@ -22,6 +22,13 @@ struct Book {
     dur_chapter_time: i64,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ReaderDirection {
+    Pull,
+    Overwrite,
+}
+
 impl Store {
     pub(super) fn remote_progress(&self, input: &[u8], preview: bool) -> Result<Vec<u8>> {
         #[derive(Deserialize)]
@@ -30,8 +37,12 @@ impl Store {
             Option<String>,
             i64,
             #[serde(default)] Option<bookshelf::Day>,
+            #[serde(default)] Option<ReaderDirection>,
         );
-        let Request(book, remote, now, reader_day) = serde_json::from_slice(input)?;
+        let Request(book, remote, now, reader_day, direction) = serde_json::from_slice(input)?;
+        if direction.is_some() && reader_day.is_none() {
+            return Err("手动同步缺少阅读日期".into());
+        }
         let chapters = self.db.query_row(
             &self.catalog.queries["BookChapter.getChapterCount"],
             [&book.book_url],
@@ -48,6 +59,21 @@ impl Store {
         let position = remote
             .as_ref()
             .map(|r| (r.dur_chapter_index, r.dur_chapter_pos));
+        let chapter_title = |row: &BookProgress<Vec<u16>>| -> Result<String> {
+            let title: String = self.db.query_row(
+                "SELECT title FROM chapters WHERE bookUrl=? AND [index]=?",
+                (&book.book_url, row.dur_chapter_index),
+                |r| r.get(0),
+            )?;
+            if row
+                .dur_chapter_title
+                .as_ref()
+                .is_some_and(|old| !old.is_empty() && old != &units(&title))
+            {
+                return Err("章节标题不匹配，请先更新目录".into());
+            }
+            Ok(title)
+        };
         if let Some(row) = &remote {
             if row.name != units(&book.name) || row.author != units(&book.author) {
                 return Err("远端书名或作者不匹配".into());
@@ -58,10 +84,22 @@ impl Store {
             {
                 return Err("远程阅读进度超出目录".into());
             }
+            if direction == Some(ReaderDirection::Overwrite) {
+                chapter_title(row)?;
+            }
         }
-        let decision = progress::decide(0, position, local, chapters);
+        // Reader menu commands are directional. Neither a missing download nor
+        // a server position ahead of the reader may silently reverse the action.
+        let decision = match (direction, position) {
+            (Some(ReaderDirection::Pull), None) => return Ok(br#"["missing"]"#.to_vec()),
+            (Some(ReaderDirection::Pull), Some(other)) if other != local => Action::Notify,
+            (Some(ReaderDirection::Overwrite), _) => Action::Upload,
+            _ => progress::decide(0, position, local, chapters),
+        };
         if decision == Action::Upload {
-            if remote.is_some_and(|r| r.dur_chapter_time > book.dur_chapter_time) {
+            if direction.is_none()
+                && remote.is_some_and(|r| r.dur_chapter_time > book.dur_chapter_time)
+            {
                 return Err("远端记录时间较新，未覆盖".into());
             }
             let data = BookProgress {
@@ -94,22 +132,20 @@ impl Store {
                     return Ok(br#"["hidden"]"#.to_vec());
                 }
             }
-            if local != (0, 0) && row.dur_chapter_time < book.dur_chapter_time {
+            let older = local != (0, 0) && row.dur_chapter_time < book.dur_chapter_time;
+            if older && direction.is_none() {
                 return Err("本地记录时间较新，未覆盖".into());
             }
-            let title: String = self.db.query_row(
-                "SELECT title FROM chapters WHERE bookUrl=? AND [index]=?",
-                (&book.book_url, row.dur_chapter_index),
-                |r| r.get(0),
-            )?;
-            if row
-                .dur_chapter_title
-                .as_ref()
-                .is_some_and(|old| !old.is_empty() && old != &units(&title))
-            {
-                return Err("章节标题不匹配，请先更新目录".into());
-            }
+            let title = chapter_title(&row)?;
             if preview {
+                if direction == Some(ReaderDirection::Pull) {
+                    return Ok(serde_json::to_vec(&(
+                        "download",
+                        title,
+                        row.dur_chapter_pos,
+                        (row.dur_chapter_index, row.dur_chapter_pos) < local || older,
+                    ))?);
+                }
                 return Ok(serde_json::to_vec(&(
                     "download",
                     title,
@@ -204,6 +240,67 @@ fn preview_does_not_change_the_chapter_or_sync_timestamp() -> Result<()> {
                 r.get::<_, i64>(1)?
             )))?,
         (0, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn reader_progress_only_moves_in_the_selected_direction_and_rechecks_the_book() -> Result<()> {
+    let store = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    store.db.execute_batch(
+        "INSERT INTO books(bookUrl,origin,name,totalChapterNum,durChapterIndex,durChapterPos,durChapterTime)
+        VALUES('b','s','test',2,1,12,300);
+        INSERT INTO chapters(bookUrl,[index],url,baseUrl,title,isVolume,isVip,isPay)
+        VALUES ('b',0,'a','','first',0,0,0), ('b',1,'b','','second',0,0,0);",
+    )?;
+    let book = serde_json::json!({"bookUrl":"b","origin":"s","name":"test","author":"","type":0,
+        "syncTime":0,"durChapterIndex":1,"durChapterPos":12,"durChapterTime":300});
+    let remote = |index: i32, title: &str, pos: i32, time: i64| {
+        serde_json::json!({"name":"test","author":"","durChapterIndex":index,"durChapterPos":pos,
+            "durChapterTime":time,"durChapterTitle":title})
+        .to_string()
+    };
+    let request = |value: Option<String>, direction: &str| {
+        serde_json::to_vec(&(&book, value, 400, [2026, 12, 30], direction))
+    };
+    let pull = request(Some(remote(0, "first", 7, 100)), "pull")?;
+    assert_eq!(
+        store.remote_progress(&pull, true)?,
+        br#"["download","first",7,true]"#
+    );
+    assert_eq!(
+        store.remote_progress(&request(None, "pull")?, false)?,
+        br#"["missing"]"#
+    );
+    let newer = remote(1, "second", 24, 600);
+    assert_eq!(
+        store.remote_progress(&request(Some(newer.clone()), "pull")?, true)?,
+        br#"["download","second",24,false]"#
+    );
+    let upload = store.remote_progress(&request(Some(newer), "overwrite")?, true)?;
+    let (action, body): (String, String) = serde_json::from_slice(&upload)?;
+    assert_eq!(action, "upload");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body)?["durChapterPos"],
+        12
+    );
+    for mode in ["pull", "overwrite"] {
+        let wrong = request(Some(remote(0, "wrong", 0, 0)), mode)?;
+        assert!(store.remote_progress(&wrong, true).is_err());
+    }
+    assert_eq!(store.remote_progress(&pull, false)?, br#"["download"]"#);
+    assert!(store.remote_progress(&pull, false).is_err());
+    assert_eq!(
+        store.db.query_row(
+            "SELECT durChapterIndex,durChapterPos,syncTime FROM books",
+            [],
+            |r| Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, i32>(1)?,
+                r.get::<_, i64>(2)?
+            ))
+        )?,
+        (0, 7, 400)
     );
     Ok(())
 }
