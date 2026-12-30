@@ -24,6 +24,17 @@ struct OnlineBook {
     word_count: Option<String>,
     latest_chapter_title: Option<String>,
     variable: Option<String>,
+    initial_variable: Option<String>,
+}
+
+fn validate_book_variable(data: Option<&str>) -> Result<()> {
+    if let Some(data) = data
+        && (data.len() > 1024 * 1024
+            || serde_json::from_str::<serde_json::Map<String, Value>>(data).is_err())
+    {
+        return Err("无效的书籍变量".into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -227,6 +238,11 @@ impl Store {
         // Bookshelf imports save search results or URL details before loading the
         // directory. Never let this path replace a saved book or clear its chapters.
         let shelf = action == "addShelfBook";
+        if book.initial_variable.is_some()
+            && (!matches!(action, "onlineBook" | "autoRefresh") || !previous.is_i64())
+        {
+            return Err("仅首次加载目录可补全书籍资料".into());
+        }
         if shelf
             && (!previous.is_null() || !entries.is_empty() || book.from_explore || book.reverse_toc)
         {
@@ -360,6 +376,33 @@ impl Store {
                 params![url, book.origin, old, kind],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, usize>(1)?)))
                 .optional()?.ok_or("书籍已变更，请重新打开")?;
+            // Complete the imported search result in the same transaction as its
+            // first directory. Never change user overrides, identity or progress.
+            if let Some(initial) = &book.initial_variable {
+                let mut variable = book
+                    .variable
+                    .clone()
+                    .or_else(|| (!initial.is_empty()).then(|| initial.clone()));
+                if !initial.is_empty()
+                    && let Some(custom) = serde_json::from_str::<Value>(initial)?.get("custom")
+                {
+                    let mut values = serde_json::from_str::<serde_json::Map<String, Value>>(
+                        variable.as_deref().unwrap_or("{}"),
+                    )?;
+                    values.insert("custom".into(), custom.clone());
+                    variable = Some(serde_json::to_string(&values)?);
+                }
+                validate_book_variable(variable.as_deref())?;
+                if book.toc_url.trim().is_empty() || self.db.execute(
+                    "UPDATE books SET intro=coalesce(nullif(?1,''),intro),coverUrl=coalesce(nullif(?2,''),coverUrl),
+                     kind=coalesce(nullif(?3,''),kind),wordCount=coalesce(nullif(?4,''),wordCount),variable=?5
+                     WHERE bookUrl=?6 AND name=?7 AND author=?8 AND coalesce(variable,'')=?9
+                     AND tocUrl='' AND totalChapterNum=0 AND NOT EXISTS(SELECT 1 FROM chapters WHERE bookUrl=?6)",
+                    params![book.intro,book.cover_url,book.kind,book.word_count,variable,url,book.name,book.author,initial],
+                )? != 1 {
+                    return Err("书籍资料已变更，请重新打开".into());
+                }
+            }
             let mut edited = self
                 .db
                 .prepare_cached(
@@ -438,12 +481,7 @@ impl Store {
             } else {
                 kind
             };
-            if let Some(data) = &book.variable
-                && (data.len() > 1024 * 1024
-                    || serde_json::from_str::<serde_json::Map<String, Value>>(data).is_err())
-            {
-                return Err("无效的书籍变量".into());
-            }
+            validate_book_variable(book.variable.as_deref())?;
             self.db.execute("INSERT INTO books(bookUrl,tocUrl,origin,originName,name,author,intro,coverUrl,type,totalChapterNum,
                 durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable,customCoverUrl,readConfig,canUpdate)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19,?20)",
@@ -532,6 +570,79 @@ fn shelf_import_defers_directory_without_allowing_overwrites() -> Result<()> {
             .is_err()
     );
     assert_eq!(check(&db)?, (1, "toc".into(), "第一章".into(), 9, variable));
+    Ok(())
+}
+
+#[test]
+fn first_shelf_directory_updates_source_metadata_only_and_rolls_back_stale_or_invalid_data()
+-> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    db.application(
+        "importSources",
+        &serde_json::to_vec(&json!(
+            [false,false,7,[{"bookSourceUrl":"s","bookSourceName":"书源"}]]
+        ))?,
+    )?;
+    let original = r#"{"custom":"保留","k":"旧"}"#;
+    let mut book = json!({"bookUrl":"url","tocUrl":"","origin":"s","name":"风雨","author":"林舟",
+        "intro":"搜索简介","variable":original});
+    db.application(
+        "addShelfBook",
+        &serde_json::to_vec(&json!([book, [], 7, null, 8]))?,
+    )?;
+    db.db.execute(
+        "UPDATE books SET customCoverUrl='本地图',customIntro='本地简介',durChapterPos=9,[group]=4",
+        [],
+    )?;
+    book["initialVariable"] = json!(original);
+    book["variable"] = json!(r#"{"custom":"远程","k":"新"}"#);
+    book["tocUrl"] = json!("toc");
+    book["intro"] = json!("详情简介");
+    book["coverUrl"] = json!("详情图");
+    book["kind"] = json!("小说");
+    book["wordCount"] = json!("十万字");
+    let row = json!({"title":"第一章","url":"a","vip":false,"volume":false,"pay":false});
+    let update = json!([book, [row], 7, 8, 9]);
+    let mut bad_chapter = update.clone();
+    bad_chapter[1][0]["title"] = json!("");
+    assert!(
+        db.application("onlineBook", &serde_json::to_vec(&bad_chapter)?)
+            .is_err()
+    );
+    for (field, value) in [
+        ("variable", "[]"),
+        ("initialVariable", ""),
+        ("name", "另一本"),
+        ("author", "另一个作者"),
+        ("tocUrl", ""),
+    ] {
+        let mut bad = update.clone();
+        bad[0][field] = json!(value);
+        assert!(
+            db.application("onlineBook", &serde_json::to_vec(&bad)?)
+                .is_err()
+        );
+    }
+    assert!(db.db.prepare("SELECT 1 FROM books WHERE intro='搜索简介' AND variable=? AND tocUrl='' AND totalChapterNum=0")?
+        .exists([original])?);
+    db.application("onlineBook", &serde_json::to_vec(&update)?)?;
+    assert!(db.db.prepare(
+        "SELECT 1 FROM books WHERE intro='详情简介' AND coverUrl='详情图' AND kind='小说' AND wordCount='十万字'
+         AND customCoverUrl='本地图' AND customIntro='本地简介' AND durChapterPos=9 AND [group]=4
+         AND json_extract(variable,'$.custom')='保留' AND json_extract(variable,'$.k')='新'
+         AND tocUrl='toc' AND totalChapterNum=1 AND lastCheckTime=9")?.exists([])?);
+    let mut replay = update;
+    replay[3] = json!(9);
+    replay[0]["initialVariable"] = json!(db.db.query_row(
+        "SELECT variable FROM books",
+        [],
+        |r| r.get::<_, String>(0)
+    )?);
+    assert!(
+        db.application("autoRefresh", &serde_json::to_vec(&replay)?)
+            .is_err()
+    );
     Ok(())
 }
 
