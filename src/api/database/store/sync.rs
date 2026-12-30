@@ -27,6 +27,7 @@ struct Book {
 enum ReaderDirection {
     Pull,
     Overwrite,
+    Sync,
 }
 
 impl Store {
@@ -84,7 +85,10 @@ impl Store {
             {
                 return Err("远程阅读进度超出目录".into());
             }
-            if direction == Some(ReaderDirection::Overwrite) {
+            if matches!(
+                direction,
+                Some(ReaderDirection::Overwrite | ReaderDirection::Sync)
+            ) {
                 chapter_title(row)?;
             }
         }
@@ -97,7 +101,7 @@ impl Store {
             _ => progress::decide(0, position, local, chapters),
         };
         if decision == Action::Upload {
-            if direction.is_none()
+            if direction != Some(ReaderDirection::Overwrite)
                 && remote.is_some_and(|r| r.dur_chapter_time > book.dur_chapter_time)
             {
                 return Err("远端记录时间较新，未覆盖".into());
@@ -138,12 +142,14 @@ impl Store {
             }
             let title = chapter_title(&row)?;
             if preview {
-                if direction == Some(ReaderDirection::Pull) {
+                if let Some(direction) = direction {
                     return Ok(serde_json::to_vec(&(
                         "download",
                         title,
                         row.dur_chapter_pos,
-                        (row.dur_chapter_index, row.dur_chapter_pos) < local || older,
+                        direction == ReaderDirection::Sync
+                            || (row.dur_chapter_index, row.dur_chapter_pos) < local
+                            || older,
                     ))?);
                 }
                 return Ok(serde_json::to_vec(&(
@@ -274,6 +280,15 @@ fn reader_progress_only_moves_in_the_selected_direction_and_rechecks_the_book() 
     );
     let newer = remote(1, "second", 24, 600);
     assert_eq!(
+        store.remote_progress(&request(Some(newer.clone()), "sync")?, true)?,
+        br#"["download","second",24,true]"#
+    );
+    assert!(
+        store
+            .remote_progress(&request(Some(remote(0, "first", 0, 600)), "sync")?, true)
+            .is_err()
+    );
+    assert_eq!(
         store.remote_progress(&request(Some(newer.clone()), "pull")?, true)?,
         br#"["download","second",24,false]"#
     );
@@ -284,7 +299,7 @@ fn reader_progress_only_moves_in_the_selected_direction_and_rechecks_the_book() 
         serde_json::from_str::<serde_json::Value>(&body)?["durChapterPos"],
         12
     );
-    for mode in ["pull", "overwrite"] {
+    for mode in ["pull", "overwrite", "sync"] {
         let wrong = request(Some(remote(0, "wrong", 0, 0)), mode)?;
         assert!(store.remote_progress(&wrong, true).is_err());
     }
