@@ -555,7 +555,7 @@ impl Store {
             }
             "cacheCandidates" | "updateCandidates" | "cacheCover" | "cacheSearch"
             | "cacheExplore" => self.cache_candidates(input, action)?,
-            "onlineBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
+            "onlineBook" | "addShelfBook" | "previewOnline" | "switchOnline" | "autoRefresh" => {
                 self.online_book(action, input)?
             }
             "finishPreview" => {

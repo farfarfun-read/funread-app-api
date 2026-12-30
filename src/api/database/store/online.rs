@@ -22,6 +22,7 @@ struct OnlineBook {
     from_explore: bool,
     kind: Option<String>,
     word_count: Option<String>,
+    latest_chapter_title: Option<String>,
     variable: Option<String>,
 }
 
@@ -223,11 +224,17 @@ impl Store {
             && matches!(action, "onlineBook" | "previewOnline");
         let (origin_name, source_type, _) =
             self.source_for_result(&book.origin, source_time, explore)?;
-        // A URL or list import can put a file source on the shelf before the user picks
-        // a file. It has no chapters and can never replace an existing book or preview.
+        // Bookshelf imports save search results or URL details before loading the
+        // directory. Never let this path replace a saved book or clear its chapters.
+        let shelf = action == "addShelfBook";
+        if shelf
+            && (!previous.is_null() || !entries.is_empty() || book.from_explore || book.reverse_toc)
+        {
+            return Err("书架导入只能新增书籍资料".into());
+        }
         let file = source_type == 3;
         if file {
-            if action != "onlineBook"
+            if !(shelf || action == "onlineBook")
                 || !previous.is_null()
                 || !entries.is_empty()
                 || !book.toc_url.is_empty()
@@ -235,7 +242,7 @@ impl Store {
             {
                 return Err("文件书源只能先保存书籍资料".into());
             }
-        } else if !(0..=2).contains(&source_type) || entries.is_empty() {
+        } else if !(0..=2).contains(&source_type) || (!shelf && entries.is_empty()) {
             return Err("书源类型或目录无效".into());
         }
         let kind = books::source_type(source_type, false);
@@ -414,7 +421,9 @@ impl Store {
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [url])?;
         } else {
-            if !previous.is_null() || !matches!(action, "onlineBook" | "previewOnline") {
+            if !previous.is_null()
+                || !matches!(action, "onlineBook" | "addShelfBook" | "previewOnline")
+            {
                 return Err("无效的目录版本".into());
             }
             if self.db.query_row(
@@ -439,7 +448,7 @@ impl Store {
                 durChapterTitle,latestChapterTitle,latestChapterTime,lastCheckTime,[order],kind,wordCount,variable,customCoverUrl,readConfig,canUpdate)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19,?20)",
                 params![url,book.toc_url,book.origin,origin_name,book.name,book.author,book.intro,book.cover_url,kind,entries.len(),
-                    entries.first().map(|c|&c.title),entries.last().map(|c|&c.title),now,self.top_book_order()?,book.kind,book.word_count,
+                    entries.first().map(|c|&c.title),entries.last().map(|c|&c.title).or(book.latest_chapter_title.as_ref()),now,self.top_book_order()?,book.kind,book.word_count,
                     book.variable,book.custom_cover_url,book.reverse_toc.then_some(r#"{"reverseToc":true}"#), !file])?;
         }
         let mut insert = self.db.prepare_cached(
@@ -464,8 +473,66 @@ impl Store {
             ])?;
         }
         self.cleanup_media(url)?;
-        Ok(entries.len())
+        Ok(if shelf { 1 } else { entries.len() })
     }
+}
+
+#[test]
+fn shelf_import_defers_directory_without_allowing_overwrites() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let add = json!([false,false,7,[{"bookSourceUrl":"s","bookSourceName":"本地回放"}]]);
+    db.application("importSources", &serde_json::to_vec(&add)?)?;
+    let book = json!({"bookUrl":"url","tocUrl":"","origin":"s","name":"风雨","author":"林舟",
+        "latestChapterTitle":"第二章","variable":"{\"edition\":\"new\"}"});
+    let shelf = json!([book, [], 7, null, 8]);
+    let row = json!({"title":"第一章","url":"a","vip":false,"volume":false,"pay":false});
+    let mut update = json!([book, [row], 7, 8, 9]);
+    update[0]["tocUrl"] = json!("toc");
+    for action in ["onlineBook", "previewOnline", "switchOnline", "autoRefresh"] {
+        assert!(
+            db.application(action, &serde_json::to_vec(&shelf)?)
+                .is_err()
+        );
+    }
+    for (index, data) in [(1, json!([row])), (2, json!(6)), (3, json!(8))] {
+        let mut invalid = shelf.clone();
+        invalid[index] = data;
+        assert!(
+            db.application("addShelfBook", &serde_json::to_vec(&invalid)?)
+                .is_err()
+        );
+    }
+    db.application("addShelfBook", &serde_json::to_vec(&shelf)?)?;
+    let check = |db: &Store| {
+        db.db.query_row(
+        "SELECT totalChapterNum,tocUrl,latestChapterTitle,lastCheckTime,variable FROM books WHERE bookUrl='url'",
+        [], |r| Ok((r.get::<_,i32>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?)))
+    };
+    let variable = r#"{"edition":"new"}"#.to_string();
+    assert_eq!(
+        check(&db)?,
+        (0, "".into(), "第二章".into(), 8, variable.clone())
+    );
+    for field in ["bookUrl", "name"] {
+        let mut duplicate = shelf.clone();
+        duplicate[0][field] = json!("other");
+        assert!(
+            db.application("addShelfBook", &serde_json::to_vec(&duplicate)?)
+                .is_err()
+        );
+    }
+    db.application("onlineBook", &serde_json::to_vec(&update)?)?;
+    assert!(
+        db.application("addShelfBook", &serde_json::to_vec(&update)?)
+            .is_err()
+    );
+    assert!(
+        db.application("onlineBook", &serde_json::to_vec(&update)?)
+            .is_err()
+    );
+    assert_eq!(check(&db)?, (1, "toc".into(), "第一章".into(), 9, variable));
+    Ok(())
 }
 
 #[test]
