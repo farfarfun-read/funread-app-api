@@ -319,6 +319,76 @@ impl Store {
             .unwrap_or_default())
     }
 
+    fn record_source_check(&self, input: &[u8]) -> Result<Vec<u8>> {
+        use crate::api::sources::{
+            check_groups, check_time, edit_groups, invalid_groups, source_comment,
+        };
+        let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let (base, elapsed, timeout, search, discovery, issues): (
+            Value,
+            i64,
+            i64,
+            bool,
+            bool,
+            Vec<String>,
+        ) = serde_json::from_slice(input)?;
+        let url = base["bookSourceUrl"].as_str().ok_or("缺少书源地址")?;
+        if elapsed < 0 || timeout <= 0 || elapsed.checked_add(timeout).is_none() {
+            return Err("校验时间无效".into());
+        }
+        // Error comments are exported with the source. Reject raw HTTP or
+        // script errors, which may contain private request or session data.
+        for issue in &issues {
+            let value = Some(issue.as_str());
+            if !matches!(issue.as_str(), "网站失效" | "js失效" | "校验超时")
+                && !(0..=3).any(|stage| {
+                    (search && value == check_groups(stage, true, false))
+                        || (discovery && value == check_groups(stage, false, false))
+                })
+            {
+                return Err("校验结果无效".into());
+            }
+        }
+        let mut query = self
+            .db
+            .prepare_cached(&self.catalog.queries["BookSource.getBookSource"])?;
+        {
+            let mut result = query.query([url])?;
+            verify_source(result.next()?.ok_or("书源已删除")?, &base, false)?;
+        }
+        let previous = units(base["bookSourceGroup"].as_str().unwrap_or_default());
+        let groups = edit_groups(&previous, &[], &[]);
+        let mut removed = invalid_groups(&groups);
+        for (enabled, query) in [(search, true), (discovery, false)] {
+            if enabled {
+                removed.push(44);
+                removed.extend(check_groups(0, query, false).unwrap().encode_utf16());
+            }
+        }
+        let retained = edit_groups(&groups, &removed, &[]);
+        let updated = edit_groups(&retained, &[], &units(&issues.join(",")));
+        let failures = invalid_groups(&updated);
+        let group = (!updated.is_empty() || !base["bookSourceGroup"].is_null())
+            .then(|| String::from_utf16(&updated))
+            .transpose()?;
+        let note = base["bookSourceComment"].as_str();
+        let mut comment = source_comment(&units(note.unwrap_or_default()), None);
+        if !failures.is_empty() {
+            comment = source_comment(&comment, Some(&failures));
+        }
+        let comment = (!comment.is_empty() || note.is_some())
+            .then(|| String::from_utf16(&comment))
+            .transpose()?;
+        let time = check_time(elapsed, timeout, failures.is_empty());
+        // A check changes local metadata only. Reimporting the source would
+        // invalidate cached chapters and change the author's publication date.
+        self.db.execute(
+            "UPDATE book_sources SET bookSourceGroup=?,bookSourceComment=?,respondTime=? WHERE bookSourceUrl=?",
+            params![group, comment, time, url],
+        )?;
+        Self::read_rows(&mut query, [url], true)
+    }
+
     fn change(&self, action: &str, input: &[u8]) -> Result<Vec<u8>> {
         let queries = &self.catalog.queries;
         let count = match action {
@@ -560,6 +630,7 @@ impl Store {
                 }
                 rows.len()
             }
+            "recordSourceCheck" => return self.record_source_check(input),
             "editSource" | "reviewSources" => {
                 let (rss, rows, mut revision): (bool, Vec<(Value, Value)>, i64) =
                     if action == "editSource" {
@@ -1299,6 +1370,75 @@ fn animation_preserves_book_settings_and_rejects_stale_edits() -> Result<()> {
         serde_json::from_str::<Value>(&saved)?,
         serde_json::json!({"useReplaceRule":false,"reSegment":true,"imageStyle":"SINGLE","pageAnim":0})
     );
+    Ok(())
+}
+
+#[test]
+fn checking_sources_preserves_rules_and_versions_and_rejects_stale_results() -> Result<()> {
+    use serde_json::json;
+    let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+    let input = json!([false, true, 101, [{
+        "bookSourceUrl": "a", "bookSourceName": "A", "lastUpdateTime": 42, "customOrder": 23,
+        "bookSourceGroup": "甲；乙，甲,网站失效,校验超时,搜索链接规则为空,发现规则为空",
+        "bookSourceComment": "// Error: 旧错误\n\n用户\n\n备注", "ruleSearch":{"name":"h1"}
+    }]]);
+    db.application("importSources", &serde_json::to_vec(&input)?)?;
+    let read = |db: &mut Store| -> Result<Value> {
+        let rows: Vec<Vec<Value>> =
+            serde_json::from_slice(&db.call("rows", "BookSource.all", b"[]")?)?;
+        let mut result = json!({});
+        for (name, value) in rows[0].iter().zip(&rows[1]) {
+            result[name.as_str().unwrap()] = value.clone();
+        }
+        Ok(result)
+    };
+    let original = read(&mut db)?;
+    let check = |db: &mut Store, data: Value| {
+        db.application("recordSourceCheck", data.to_string().as_bytes())
+    };
+    for invalid in [
+        json!([
+            original,
+            9,
+            30,
+            true,
+            true,
+            ["https://private.invalid/?key=123"]
+        ]),
+        json!([original, 9, 30, false, true, ["搜索失效"]]),
+        json!([original, -1, 30, true, true, []]),
+        json!([original, i64::MAX, 30, true, true, []]),
+    ] {
+        assert!(check(&mut db, invalid).is_err());
+    }
+    assert_eq!(read(&mut db)?, original);
+    let failed = json!([original, 9, 30, true, false, ["搜索目录失效"]]);
+    check(&mut db, failed.clone())?;
+    let mut expected = original.clone();
+    expected["bookSourceGroup"] = json!("甲,乙,发现规则为空,搜索目录失效");
+    expected["bookSourceComment"] = json!("// Error: 搜索目录失效\n\n用户\n备注");
+    expected["respondTime"] = json!(39);
+    assert_eq!(read(&mut db)?, expected);
+    assert!(check(&mut db, failed).is_err());
+    check(
+        &mut db,
+        json!([expected, 5, 30, true, true, ["搜索链接规则为空"]]),
+    )?;
+    expected["bookSourceGroup"] = json!("甲,乙,搜索链接规则为空");
+    expected["bookSourceComment"] = json!("用户\n备注");
+    expected["respondTime"] = json!(5);
+    assert_eq!(read(&mut db)?, expected);
+    assert_eq!(
+        db.import_versions("book_sources", &[("a".into(), 101)])?,
+        [42]
+    );
+    db.db.execute(
+        "UPDATE book_sources SET enabled=0 WHERE bookSourceUrl='a'",
+        [],
+    )?;
+    assert!(check(&mut db, json!([expected, 1, 30, true, true, []])).is_err());
+    expected["enabled"] = json!(0);
+    assert_eq!(read(&mut db)?, expected);
     Ok(())
 }
 
