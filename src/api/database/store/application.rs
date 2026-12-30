@@ -631,18 +631,18 @@ impl Store {
                 rows.len()
             }
             "recordSourceCheck" => return self.record_source_check(input),
-            "editSource" | "reviewSources" => {
-                let (rss, rows, mut revision): (bool, Vec<(Value, Value)>, i64) =
-                    if action == "editSource" {
-                        let (rss, base, draft, now): (bool, Value, Value, i64) =
-                            serde_json::from_slice(input)?;
-                        if base.is_null() {
-                            return Err("缺少原来源".into());
-                        }
-                        (rss, vec![(base, draft)], now)
-                    } else {
-                        serde_json::from_slice(input)?
-                    };
+            "editSource" | "saveSourceDraft" | "reviewSources" => {
+                let editing = action != "reviewSources";
+                let (rss, rows, mut revision): (bool, Vec<(Value, Value)>, i64) = if editing {
+                    let (rss, base, draft, now): (bool, Value, Value, i64) =
+                        serde_json::from_slice(input)?;
+                    if base.is_null() && action != "saveSourceDraft" {
+                        return Err("缺少原来源".into());
+                    }
+                    (rss, vec![(base, draft)], now)
+                } else {
+                    serde_json::from_slice(input)?
+                };
                 let key = if rss { "sourceUrl" } else { "bookSourceUrl" };
                 let sql = if rss {
                     "SELECT * FROM rssSources WHERE sourceUrl=?"
@@ -658,12 +658,20 @@ impl Store {
                             return Err("来源已存在，请重新打开".into());
                         }
                     } else {
-                        if draft[key] != base[key] {
-                            return Err("编辑时不可变更来源地址".into());
+                        let previous = base[key].as_str().ok_or("缺少原来源地址")?;
+                        if url != previous {
+                            if !editing {
+                                return Err("导入时不可变更来源地址".into());
+                            }
+                            if query.exists([url])? {
+                                return Err("新地址已有来源，请先检查".into());
+                            }
                         }
-                        let mut result = query.query([url])?;
-                        let row = result.next()?.ok_or("来源已删除")?;
-                        verify_source(row, &base, false)?;
+                        {
+                            let mut result = query.query([previous])?;
+                            let row = result.next()?.ok_or("来源已删除")?;
+                            verify_source(row, &base, false)?;
+                        }
                         revision = revision.max(
                             base["lastUpdateTime"]
                                 .as_i64()
@@ -671,8 +679,21 @@ impl Store {
                                 .checked_add(1)
                                 .ok_or("来源版本无效")?,
                         );
+                        if url != previous {
+                            // Keep cached articles and favorites on an explicit RSS edit.
+                            // A collision or an invalid draft rolls back the entire edit.
+                            if rss {
+                                for op in ["RssStar.updateOrigin", "RssArticle.updateOrigin"] {
+                                    self.db
+                                        .prepare_cached(&self.catalog.queries[op])?
+                                        .execute([url, previous])
+                                        .map_err(|_| "收藏或缓存文章迁移失败，请检查新地址是否有重复链接")?;
+                                }
+                            }
+                            self.remove_sources(&serde_json::to_vec(&(!rss, [previous]))?)?;
+                        }
                     }
-                    if action == "editSource" {
+                    if editing {
                         draft
                             .as_object_mut()
                             .ok_or("来源格式无效")?
@@ -683,8 +704,14 @@ impl Store {
                     drafts.push(draft);
                 }
                 let inserted =
-                    self.import_sources(&serde_json::to_vec(&(rss, true, revision, drafts))?)?;
-                if action == "reviewSources" && !rss && inserted != 0 {
+                    self.import_sources(&serde_json::to_vec(&(rss, true, revision, &drafts))?)?;
+                if action == "saveSourceDraft" {
+                    // Capture the exact base for the next save before releasing the
+                    // transaction. A separate lookup could absorb a concurrent edit.
+                    let url = drafts[0][key].as_str().ok_or("缺少来源地址")?;
+                    return Self::read_rows(&mut query, [url], true);
+                }
+                if !editing && !rss && inserted != 0 {
                     self.normalize_sources()?;
                 }
                 inserted
@@ -1643,6 +1670,112 @@ fn reviewed_books_only_normalize_duplicate_or_out_of_range_source_orders() -> Re
         db.import_versions("book_sources", &[("G".into(), 88)])?,
         [88]
     );
+    Ok(())
+}
+
+#[test]
+fn source_editor_saves_return_exact_snapshots_for_subsequent_changes() -> Result<()> {
+    use serde_json::json;
+    for rss in [false, true] {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        let (key, name) = if rss {
+            ("sourceUrl", "sourceName")
+        } else {
+            ("bookSourceUrl", "bookSourceName")
+        };
+        let save = |db: &mut Store, base: Value, draft: Value| -> Result<Value> {
+            let input = serde_json::to_vec(&json!([rss, base, draft, 30]))?;
+            let (rows, _): (Vec<Vec<Value>>, Value) =
+                serde_json::from_str(&db.application("saveSourceDraft", &input)?)?;
+            assert_eq!(rows.len(), 2);
+            let mut result = json!({});
+            for (field, value) in rows[0].iter().zip(&rows[1]) {
+                result[field.as_str().unwrap()] = value.clone();
+            }
+            Ok(result)
+        };
+        let new = json!({key: "first", name: "A", "lastUpdateTime": 42});
+        let stored = save(&mut db, Value::Null, new.clone())?;
+        assert_eq!(stored["lastUpdateTime"], 30);
+        assert!(save(&mut db, Value::Null, new.clone()).is_err());
+        let moved = save(&mut db, stored.clone(), json!({key: "second", name: "B"}))?;
+        assert_eq!(moved[key], "second");
+        assert_eq!(moved["lastUpdateTime"], 31);
+        assert!(save(&mut db, stored, new.clone()).is_err());
+        let updated = save(&mut db, moved.clone(), json!({key: "second", name: "C"}))?;
+        assert_eq!(updated[name], "C");
+        assert_eq!(updated["lastUpdateTime"], 32);
+        assert!(save(&mut db, moved, new).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_explicit_edits_move_source_addresses_and_preserve_rss_content() -> Result<()> {
+    use serde_json::json;
+    for rss in [false, true] {
+        let mut db = Store::open(":memory:", true, "zh_CN", str::cmp)?;
+        let (key, name, lookup) = if rss {
+            ("sourceUrl", "sourceName", "RssSource.all")
+        } else {
+            ("bookSourceUrl", "bookSourceName", "BookSource.all")
+        };
+        let initial = json!([rss, true, 30, [
+            {key: "old", name: "A", "customOrder": 1, "lastUpdateTime": 9},
+            {key: "taken", name: "B", "customOrder": 2}
+        ]]);
+        db.application("importSources", &serde_json::to_vec(&initial)?)?;
+        let rows: Vec<Vec<Value>> = serde_json::from_slice(&db.call("rows", lookup, b"[]")?)?;
+        let mut original = json!({});
+        for (field, value) in rows[0].iter().zip(&rows[1]) {
+            original[field.as_str().unwrap()] = value.clone();
+        }
+        db.db.execute_batch(
+            "INSERT INTO caches(key,value,deadline) VALUES ('sourceVariable_old','v',0);
+             INSERT INTO rssArticles(origin,sort,title,link,[order],read) VALUES ('old','s','article','link',1,0);
+             INSERT INTO rssStars(origin,sort,title,starTime,link) VALUES ('old','s','saved',1,'link'),('conflict','s','keep',1,'link');",
+        )?;
+        let draft = |url, title| json!({key: url, name: title});
+        let replacement = draft("new", "A2");
+        let batch = json!([rss, [[original, replacement]], 40]);
+        assert!(
+            db.application("reviewSources", &serde_json::to_vec(&batch)?)
+                .is_err()
+        );
+        let edit = |db: &mut Store, base: &Value, row: Value| {
+            db.application(
+                "editSource",
+                json!([rss, base, row, 40]).to_string().as_bytes(),
+            )
+        };
+        assert!(edit(&mut db, &original, draft("taken", "B")).is_err());
+        assert!(edit(&mut db, &original, draft("new", "")).is_err());
+        let mut stale = original.clone();
+        stale["customOrder"] = 10.into();
+        assert!(edit(&mut db, &stale, replacement.clone()).is_err());
+        if rss {
+            assert!(edit(&mut db, &original, draft("conflict", "A")).is_err());
+        }
+        assert_eq!(db.source_variable("old")?, "v");
+        edit(&mut db, &original, replacement.clone())?;
+        assert!(edit(&mut db, &original, replacement).is_err());
+        assert_eq!(db.source_variable("old")?, "");
+        let rows: Vec<Vec<Value>> = serde_json::from_slice(&db.call("rows", lookup, b"[]")?)?;
+        let field = |name| rows[0].iter().position(|v| v == name).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][field(key)], "new");
+        assert_eq!(rows[1][field(name)], "A2");
+        assert_eq!(rows[1][field("lastUpdateTime")], 40);
+        assert_eq!(rows[2][field(key)], "taken");
+        for (table, title) in [("rssArticles", "article"), ("rssStars", "saved")] {
+            let origin: String = db.db.query_row(
+                &format!("SELECT origin FROM {table} WHERE title=?"),
+                [title],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, if rss { "new" } else { "old" });
+        }
+    }
     Ok(())
 }
 
