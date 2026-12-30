@@ -249,12 +249,18 @@ impl Store {
             if old == *url || name != book.name {
                 return Err("请选择同名的其他版本".into());
             }
-            let (index, title, total, original): (i32, Option<String>, i32, i32) = self.db.query_row(
-                "SELECT durChapterIndex,durChapterTitle,totalChapterNum,type FROM books
-                 WHERE bookUrl=? AND origin=? AND name=? AND author=? AND lastCheckTime=? AND (type & 256)=0
+            let (index, title, total, original): (i32, Option<String>, i32, i32) = self
+                .db
+                .query_row(
+                    "SELECT durChapterIndex,durChapterTitle,totalChapterNum,type FROM books
+                 WHERE bookUrl=? AND origin=? AND name=? AND author=? AND lastCheckTime=?
+                 AND ((type & 256)=0 OR (origin='loc_book' AND (type & 1024)=0))
                  AND (?6 IS NULL OR coalesce(variable,'')=?6)",
-                params![old, origin, name, author, time, variable], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .optional()?.ok_or("原书已变更，请重新打开")?;
+                    params![old, origin, name, author, time, variable],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?
+                .ok_or("原书已变更，请重新打开")?;
             if original & books::MEDIA_AND_LOCAL != kind && !change_type {
                 return Err("书籍类型不一样，请确认换源".into());
             }
@@ -305,6 +311,15 @@ impl Store {
             self.remove_chapter_edits(&old)?;
             self.db
                 .execute("DELETE FROM chapters WHERE bookUrl=?", [&old])?;
+            if origin == "loc_book" {
+                // Switching the shelf entry leaves the original file untouched. Encoding and
+                // archive labels belong to that file, while the reading preferences carry over.
+                self.db.execute(
+                    "UPDATE books SET charset=NULL,readConfig=CASE WHEN json_valid(readConfig)
+                     THEN json_remove(readConfig,'$.archiveName') ELSE readConfig END WHERE bookUrl=?",
+                    [&old],
+                )?;
+            }
             self.db.execute("UPDATE books SET bookUrl=?,origin=?,originName=?,tocUrl=?,intro=?,coverUrl=?,type=?,author=?,
                 totalChapterNum=?,durChapterIndex=?,durChapterTitle=?,latestChapterTitle=?,lastCheckTime=?,latestChapterTime=?,lastCheckCount=0,kind=?,wordCount=?,
                 variable=CASE WHEN origin=? THEN variable ELSE NULL END WHERE bookUrl=?",
@@ -630,6 +645,71 @@ fn switching_source_moves_marks_and_progress_and_preserves_unconfirmed_edits() -
          WHERE b.bookUrl='b' AND b.author='林舟' AND b.type=8 AND durChapterIndex=2 AND durChapterPos=55
          AND m.chapterIndex=2 AND m.chapterPos=12 AND m.chapterName=? AND durChapterTitle=m.chapterName"
     )?.exists([titles[2]])?);
+    Ok(())
+}
+
+#[test]
+fn confirmed_local_switch_keeps_file_progress_bookmarks_and_reading_preferences() -> Result<()> {
+    use crate::api::database::ImportOptions;
+    use serde_json::json;
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("books/local/book.txt");
+    fs::create_dir_all(file.parent().unwrap())?;
+    let text = "第一章 山\n山间小路\n第二章 水\n春水初生";
+    fs::write(&file, text)?;
+    let mut db = Store::open(
+        root.path().join("funread.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let old = file.to_str().unwrap();
+    let options: ImportOptions = serde_json::from_value(json!({
+        "credits":["山水","乙"], "archiveName":"山水.zip", "charset":"UTF-8"
+    }))?;
+    Store::prepare_import(old.into(), "山水.txt".into(), 10, &[], None, None, options)?(&mut db)?;
+    db.db.execute_batch(
+        "UPDATE books SET durChapterIndex=1,durChapterPos=2,durChapterTime=25,durChapterTitle='第二章 水',
+         [group]=4,[order]=-5,customIntro='自定',customCoverUrl='图',customTag='读完',
+         readConfig=json_set(readConfig,'$.pageAnim',3);
+         INSERT INTO bookmarks VALUES(90,'山水','乙',1,1,'第二章 水','春','笔记');",
+    )?;
+    let add = json!([false,false,7,[{"bookSourceUrl":"site","bookSourceName":"书站"}]]);
+    db.application("importSources", &serde_json::to_vec(&add)?)?;
+    let row = |key, title| json!({"url":key,"title":title,"vip":false,"volume":false,"pay":false});
+    let switch = |revision, confirm, key| {
+        serde_json::to_vec(&json!([
+            {"bookUrl":"new","origin":"site","name":"山水","author":"乙","tocUrl":"toc"},
+            [row("0","前言"),row("1","第一章 山"),row(key,"第二章 水")],
+            7, [old,"loc_book","山水","乙",revision,false,confirm,""], 30
+        ]))
+    };
+    // The duplicate chapter fails after moving bookmarks and replacing the book inside the transaction.
+    for invalid in [
+        switch(10, false, "2")?,
+        switch(9, true, "2")?,
+        switch(10, true, "1")?,
+    ] {
+        assert!(db.application("switchOnline", &invalid).is_err());
+        assert!(db.db.prepare(
+            "SELECT 1 FROM books,bookmarks WHERE bookUrl=? AND origin='loc_book' AND type=776
+             AND durChapterIndex=1 AND chapterIndex=1 AND charset='UTF-8'
+             AND json_extract(readConfig,'$.archiveName')='山水.zip'
+             AND EXISTS(SELECT 1 FROM chapters c WHERE c.bookUrl=books.bookUrl)"
+        )?.exists([old])?);
+    }
+    db.application("switchOnline", &switch(10, true, "2")?)?;
+    assert!(db.db.prepare(
+        "SELECT 1 FROM books,bookmarks WHERE bookUrl='new' AND origin='site' AND type=8
+         AND [group]=4 AND [order]=-5 AND canUpdate=0 AND durChapterTime=25
+         AND customIntro='自定' AND customCoverUrl='图' AND customTag='读完'
+         AND charset IS NULL AND json_extract(readConfig,'$.archiveName') IS NULL
+         AND json_extract(readConfig,'$.pageAnim')=3 AND durChapterIndex=2 AND durChapterPos=2
+         AND chapterIndex=2 AND chapterPos=1 AND chapterName='第二章 水' AND durChapterTitle=chapterName
+         AND (SELECT count(*) FROM chapters WHERE bookUrl='new')=3"
+    )?.exists([])?);
+    assert_eq!(fs::read_to_string(file)?, text);
     Ok(())
 }
 
