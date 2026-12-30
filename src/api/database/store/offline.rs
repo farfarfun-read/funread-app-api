@@ -212,9 +212,8 @@ impl Store {
             // name until it is restored or the book's edits are discarded.
             let marker = format!("rename:{}{}", prefix(&url), key);
             self.db.execute(
-                "INSERT OR IGNORE INTO caches(key,value,deadline)
-                 SELECT ?,?,0 FROM books WHERE bookUrl=? AND origin!='loc_book'",
-                params![marker, before, url],
+                "INSERT OR IGNORE INTO caches(key,value,deadline) VALUES (?,?,0)",
+                params![marker, before],
             )?;
             self.db.execute(
                 "DELETE FROM caches WHERE key=? AND value=?",

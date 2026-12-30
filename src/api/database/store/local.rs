@@ -1868,16 +1868,19 @@ fn check_txt_rule(reversed: bool) -> Result<()> {
     let index = usize::from(reversed);
     assert_eq!(saved, (index, offset + 2, index, offset + 3));
     assert!(store.application("reindexText", &args("^第二章")?).is_err());
-    store.db.execute(
-        "INSERT INTO caches(key,value,deadline) VALUES (?,'旧章名',0)",
-        [format!("rename:{}{key}", super::offline::prefix(url))],
-    )?;
+    let original = if reversed { "尾声" } else { "第一章 山" };
+    let rename =
+        |before: &str, after: &str| serde_json::to_vec(&(url, 0, &key, (), (), (before, after)));
+    store.application("editChapter", &rename(original, "手改标题")?)?;
     assert!(
         store
             .application("refreshText", &refresh("^第一章|^尾声")?)
             .is_err()
     );
     assert_eq!(store.reversed_toc(url)?, reversed);
+    store.application("editChapter", &rename("手改标题", original)?)?;
+    store.application("refreshText", &refresh("^第一章|^尾声")?)?;
+    assert!(!store.has_chapter_edits(url)?);
     assert_eq!(fs::read_to_string(path)?, text);
     Ok(())
 }
