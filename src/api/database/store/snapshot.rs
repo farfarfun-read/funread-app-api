@@ -390,6 +390,10 @@ impl Store {
                 return Err("无效备份路径".into());
             }
             for (name, max) in reader_files(&metadata["settings"]) {
+                let cover = matches!(name.as_str(), "dayCover" | "nightCover");
+                if skip(if cover { "coverConfig" } else { "readConfig" }) {
+                    continue;
+                }
                 let entry = format!("reader/{name}");
                 if !names.contains(&entry) {
                     continue;
@@ -616,6 +620,50 @@ impl Store {
         }
         Ok(format!("[{},{}]", summary, std::str::from_utf8(&changed)?))
     }
+}
+
+#[test]
+fn android_skips_ignored_preferences_before_decoding_their_values() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(
+        dir.path().join("library.db").to_str().unwrap(),
+        true,
+        "zh_CN",
+        str::cmp,
+    )?;
+    let root = store.backup_root()?;
+    let stage = root.join("import");
+    fs::create_dir_all(&stage)?;
+    let file = stage.join("backup.zip");
+    let mut zip = ZipWriter::new(File::create(&file)?);
+    for (name, text) in [
+        (
+            "config.xml",
+            r#"<map><int name="threadCount" value="broken"/><int name="ttsTimer" value="9"/></map>"#,
+        ),
+        ("readConfig.json", "["),
+        ("shareReadConfig.json", "{"),
+        ("themeConfig.json", "[]"),
+        ("coverRule.json", "{}"),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(text.as_bytes())?;
+    }
+    zip.finish()?;
+    let load =
+        |exclude: &[String]| Store::prepare_snapshot(root.clone(), file.to_str().unwrap(), exclude);
+    assert!(load(&["readConfig".into()]).is_err());
+    assert!(load(&["threadCount".into()]).is_err());
+    let copy = load(&[
+        "threadCount".into(),
+        "readConfig".into(),
+        "coverConfig".into(),
+    ])?;
+    assert_eq!(
+        copy.settings,
+        serde_json::json!({"ttsTimer":9, "themeConfig":[], "coverRule":{}})
+    );
+    Ok(())
 }
 
 #[test]
@@ -932,7 +980,12 @@ fn snapshot_stages_only_selected_reader_assets() -> Result<()> {
     Store::prepare_snapshot(store.backup_root()?, path, &["settings".into()])?;
     assert!(!stage.join("reader-font").exists());
     assert!(!stage.join("reader-font-1").exists());
-    Store::prepare_snapshot(store.backup_root()?, path, &[])?;
+    Store::prepare_snapshot(store.backup_root()?, path, &["readConfig".into()])?;
+    assert_eq!(fs::read(stage.join("dayCover"))?, b"dayCover");
+    assert!(!stage.join("reader-font").exists());
+    assert!(!stage.join("reader-font-1").exists());
+    assert!(!stage.join("paper-0").exists());
+    Store::prepare_snapshot(store.backup_root()?, path, &["coverConfig".into()])?;
     assert_eq!(fs::read(stage.join("reader-font"))?, b"reader-font");
     assert_eq!(fs::read(stage.join("reader-font-1"))?, b"reader-font-1");
     assert_eq!(fs::read(stage.join("reader-font-2"))?, b"reader-font-2");

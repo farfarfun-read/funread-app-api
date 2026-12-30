@@ -49,6 +49,11 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
         4 => favorites::edit(bytes),
         5 => bookmarks::book_markdown(bytes),
         6 => update::assets(bytes),
+        49 => {
+            let groups: Vec<String> = serde_json::from_slice(bytes).ok()?;
+            let groups: Vec<_> = groups.into_iter().map(String::into_bytes).collect();
+            serde_json::to_string(&backup::plan(&groups))
+        }
         48 => serde_json::to_string(&imports::shared_json_archive(bytes)?),
         47 => {
             let (current, previous, ranges, limit): (i32, i32, Vec<[i32; 2]>, i32) =

@@ -24,7 +24,7 @@ fn filename(table: &str) -> &str {
     }
 }
 
-fn preferences(bytes: &[u8]) -> Result<Value> {
+fn preferences(bytes: &[u8], exclude: &[String]) -> Result<Value> {
     let xml = roxmltree::Document::parse(std::str::from_utf8(bytes)?)?;
     let root = xml.root_element();
     if !root.has_tag_name("map") {
@@ -35,6 +35,9 @@ fn preferences(bytes: &[u8]) -> Result<Value> {
         let Some(name) = node.attribute("name") else {
             continue;
         };
+        if exclude.iter().any(|key| key == name) {
+            continue;
+        }
         let raw = node.attribute("value").unwrap_or_default();
         let value = match node.tag_name().name() {
             "boolean" => Value::from(raw.parse::<bool>()?),
@@ -90,7 +93,7 @@ fn android_source_and_export_preferences() -> Result<()> {
         <string name="fontFolder">content://private</string>
     </map>"#;
     assert_eq!(
-        preferences(xml.as_bytes())?,
+        preferences(xml.as_bytes(), &[])?,
         serde_json::json!({
             "searchGroup":"仙侠", "searchScope":"仙侠,历史",
             "remoteServerId":4611686018427387906_i64, "autoCheckNewBackup":false,
@@ -195,12 +198,15 @@ pub(super) fn prepare(
         data.insert(table.to_owned(), rows);
     }
     let mut settings = if !skip("settings") && names.contains("config.xml") {
-        preferences(&read("config.xml")?)?
+        preferences(&read("config.xml")?, exclude)?
     } else {
         serde_json::json!({})
     };
     if !skip("settings") {
         for key in super::ANDROID_CONFIGS {
+            if skip("readConfig") && matches!(key, "readConfig" | "shareReadConfig") {
+                continue;
+            }
             let file = format!("{key}.json");
             if names.contains(&file) {
                 let bytes = read(&file)?;
