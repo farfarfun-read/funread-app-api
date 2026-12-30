@@ -54,6 +54,10 @@ enum Policy {
         pattern: String,
         url: String,
     },
+    SpeechContent {
+        pattern: String,
+        mime: String,
+    },
     WordCount {
         value: String,
     },
@@ -72,6 +76,8 @@ enum Policy {
         kind: RequestKind,
         method: String,
         headers: Vec<(String, String)>,
+        #[serde(default)]
+        speech_login: bool,
     },
     Redirect {
         kind: RequestKind,
@@ -284,6 +290,30 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
                 .map_err(|_| "详情地址匹配规则错误或过于复杂")?;
             json!({"matched":matched})
         }
+        Policy::SpeechContent { pattern, mime } => {
+            // HttpReadAloudService checks the complete MIME type before the
+            // first playback byte. Bound regex work for imported rules.
+            let mime = mime.split(';').next().unwrap_or_default().trim();
+            let matched = if mime.is_empty() {
+                true
+            } else if mime.starts_with("text/") || mime == "application/json" {
+                false
+            } else if pattern.trim().is_empty() {
+                true
+            } else {
+                let invalid = "朗读音频类型规则错误或过于复杂";
+                if pattern.len() > 8192 || mime.len() > 1024 {
+                    return Err(invalid);
+                }
+                fancy_regex::RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
+                    .backtrack_limit(100_000)
+                    .delegate_size_limit(2 << 20)
+                    .build()
+                    .and_then(|rule| rule.is_match(mime))
+                    .map_err(|_| invalid)?
+            };
+            json!({"matched":matched})
+        }
         Policy::WordCount { value } => {
             json!({"label":super::books::word_count_label(0, Some(&value))})
         }
@@ -369,6 +399,7 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
             kind,
             method,
             headers,
+            speech_login,
         } => {
             let method = method.to_ascii_uppercase();
             match method.as_str() {
@@ -396,8 +427,15 @@ fn plan(policy: Policy) -> Result<Value, &'static str> {
                 RequestKind::Audio | RequestKind::Book => (900, 512),
                 _ => (35, 16),
             };
+            // A speech login is a separate per-engine user action. A source
+            // script or an arbitrary Cookie rule cannot opt into a session.
+            let session = match kind {
+                RequestKind::Script => false,
+                RequestKind::Speech => speech_login,
+                _ => true,
+            };
             json!({"method": method, "headers":safe, "maxRequests":6,
-                "timeout":seconds, "limit":mib << 20, "session":!matches!(kind,RequestKind::Script | RequestKind::Speech)})
+                "timeout":seconds, "limit":mib << 20, "session":session})
         }
         Policy::Redirect {
             kind,
@@ -655,6 +693,32 @@ mod tests {
         assert!(request("speech", "DELETE", "ok")["error"].is_string());
         assert!(request("script", "POST", "ok")["error"].is_string());
         assert!(request("document", "GET", "a\r\nb")["error"].is_string());
+    }
+
+    #[test]
+    fn speech_limits_logins_and_validates_audio_before_streaming() {
+        let request = |kind: &str, enabled: bool| {
+            apply(json!({
+                "action":"request", "kind":kind, "method":"GET", "speechLogin":enabled,
+                "headers":[["Cookie","synthetic"],["X-NLS-Token","synthetic"]]
+            }))
+        };
+        assert_eq!(request("speech", false)["session"], false);
+        assert_eq!(request("speech", true)["session"], true);
+        assert_eq!(request("speech", true)["headers"], json!({}));
+        assert_eq!(request("script", true)["session"], false);
+        let content = |pattern: &str, mime: &str| {
+            apply(json!({"action":"speechContent","pattern":pattern,"mime":mime}))
+        };
+        assert_eq!(
+            content("audio/(wav|mpeg)", "audio/mpeg; charset=utf-8")["matched"],
+            true
+        );
+        assert_eq!(content("audio/mpeg", "audio/mpeg2")["matched"], false);
+        assert_eq!(content("audio/mpeg", "")["matched"], true);
+        assert_eq!(content(".*", "text/html")["matched"], false);
+        assert_eq!(content("", "application/json")["matched"], false);
+        assert!(content("(", "audio/wav")["error"].is_string());
     }
 
     #[test]
