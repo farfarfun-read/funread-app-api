@@ -646,7 +646,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "funread_app_api"
+name = "funread_app_engine"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
