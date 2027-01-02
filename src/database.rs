@@ -37,7 +37,7 @@ fn committed(id: i64) -> Result<std::sync::MutexGuard<'static, HashMap<i64, Stor
 }
 
 // The WHATWG gb2312 label accepts GBK extensions and maps two symbols differently.
-static GB2312: LazyLock<HashMap<char, [u8; 2]>> = LazyLock::new(|| {
+pub(crate) static GB2312: LazyLock<HashMap<char, [u8; 2]>> = LazyLock::new(|| {
     let mut table = HashMap::with_capacity(7445);
     for (row, columns) in [
         (1, 1..=94),
@@ -118,10 +118,129 @@ fn write_text(file: &mut impl std::io::Write, charset: &str, text: &str) -> Resu
     Ok(())
 }
 
-fn export_text(id: i64, input: &str) -> Result<String> {
+fn export_component(raw: &str) -> Result<String> {
     use crate::api::progress;
-    use funread_app_core::epub_write::{Writer, escape};
-    use std::{fs, io::Write};
+    let name = progress::normalize_file_name(&raw.trim().encode_utf16().collect::<Vec<_>>());
+    if !progress::download_name(&name) {
+        return Err("插图导出目录名无效或过长".into());
+    }
+    Ok(String::from_utf16(&name)?)
+}
+
+fn cached_illustration(
+    root: &std::path::Path,
+    folder: &str,
+    index: usize,
+) -> Result<Option<Vec<u8>>> {
+    let file = root
+        .parent()
+        .ok_or("无效书库路径")?
+        .join("media")
+        .join(folder)
+        .join(index.to_string());
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let metadata = file.metadata()?;
+    if file.canonicalize()? != file || !metadata.is_file() || metadata.len() > 16 << 20 {
+        return Err("章节插图路径无效或文件过大".into());
+    }
+    Ok(Some(std::fs::read(file)?))
+}
+
+// Each worker holds at most one ready chapter. The ZIP and TXT writers consume in TOC order.
+fn export_ordered<T: Sync, U: Send>(
+    entries: &[T],
+    parallel: bool,
+    prepare: impl Fn(&T) -> Result<U> + Sync,
+    mut publish: impl FnMut(usize, U) -> Result<()>,
+) -> Result<()> {
+    if !parallel || entries.len() < 2 {
+        for (number, entry) in entries.iter().enumerate() {
+            publish(number, prepare(entry)?)?;
+        }
+        return Ok(());
+    }
+    let width = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .clamp(2, 9)
+        .min(entries.len());
+    std::thread::scope(|scope| {
+        let mut outputs = Vec::with_capacity(width);
+        for offset in 0..width {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            outputs.push(rx);
+            let prepare = &prepare;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                for entry in entries.iter().skip(offset).step_by(width) {
+                    if tx.send(prepare(entry).map_err(|e| e.to_string())).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        }
+        for number in 0..entries.len() {
+            publish(number, outputs[number % width].recv()??)?;
+        }
+        Ok(())
+    })
+}
+
+// Match normalizeOnlineSpaces in the reader without decoding arbitrary HTML.
+// Run after illustrations() has consumed the stored UTF-16 image positions.
+fn cached_online_spaces(body: String) -> String {
+    if !body.contains(['&', '\u{a0}']) {
+        return body;
+    }
+    static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let token = r"(?:\x{a0}|&(?:amp;)*(?:nbsp|#0*160|#x0*a0);)";
+        regex::Regex::new(&format!(r"(?i){token}(?:[ \t　]*{token})*")).unwrap()
+    });
+    let mut output = String::new();
+    let mut from = 0;
+    for span in SPACES.find_iter(&body) {
+        let value = span.as_str();
+        if value.is_ascii()
+            && !value[1..].contains('&')
+            && matches!(
+                (
+                    body[..span.start()].chars().next_back(),
+                    body[span.end()..].chars().next()
+                ),
+                (Some('`'), Some('`'))
+                    | (Some('"'), Some('"'))
+                    | (Some('\''), Some('\''))
+                    | (Some('“'), Some('”'))
+                    | (Some('‘'), Some('’'))
+                    | (Some('「'), Some('」'))
+                    | (Some('『'), Some('』'))
+            )
+        {
+            continue;
+        }
+        output.push_str(&body[from..span.start()]);
+        output.push(' ');
+        from = span.end();
+    }
+    if from == 0 {
+        return body;
+    }
+    output.push_str(&body[from..]);
+    output
+}
+
+fn export_text(id: i64, input: &str) -> Result<String> {
+    use crate::api::{epub, progress};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use funread_app_core::{
+        epub_read::Epub,
+        epub_write::{Writer, escape},
+    };
+    use md5::{Digest, Md5};
+    use std::{
+        fs,
+        io::{BufReader, Write},
+    };
     #[derive(serde::Deserialize)]
     struct Export {
         url: String,
@@ -141,8 +260,43 @@ fn export_text(id: i64, input: &str) -> Result<String> {
         charset: String,
         #[serde(default)]
         filename: String,
+        #[serde(default)]
+        pictures: bool,
+        #[serde(default)]
+        real_author: Option<String>,
+        #[serde(default)]
+        assets: Option<Vec<[String; 3]>>,
+        #[serde(default)]
+        cover: Option<String>,
+        #[serde(default)]
+        parallel: bool,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        words: String,
+        #[serde(default)]
+        default_replace: Option<bool>,
+        #[serde(default)]
+        text_layout: Option<[String; 3]>,
+        #[serde(default)]
+        converter: u8,
+    }
+    struct Chapter {
+        display: String,
+        body: String,
+        images: Vec<String>,
+        links: Vec<String>,
+        media: Option<String>,
+        volume: bool,
     }
     let task: Export = serde_json::from_str(input)?;
+    let dictionary = match task.converter {
+        0 => None,
+        1 | 2 => {
+            Some(crate::api::chinese::dictionary(task.converter == 2).ok_or("简繁词典未加载")?)
+        }
+        _ => return Err("不支持的简繁转换模式".into()),
+    };
     if task.entries.is_empty() {
         return Err("请选择章节".into());
     }
@@ -187,78 +341,255 @@ fn export_text(id: i64, input: &str) -> Result<String> {
     }
     let path = directory.path().join(name);
     let mut file = fs::File::create_new(&path)?;
+    let author = task.real_author.unwrap_or_else(|| task.author.clone());
+    let intro = String::from_utf16_lossy(
+        &funread_app_core::html::format_html(
+            &task.description.encode_utf16().collect::<Vec<_>>(),
+            false,
+            true,
+            |ch| Some(ch.is_numeric()),
+        )
+        .ok_or("简介解析失败")?,
+    );
+    let mut model = r#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{ori_title}</title></head><body><h1>{title}</h1>{content}</body></html>"#.to_owned();
     let mut writer = if task.epub {
-        Some(Writer::new(file.try_clone()?)?)
+        let mut writer = Writer::new(file.try_clone()?)?;
+        if let Some(bytes) = task.cover {
+            writer.add(
+                "Images/cover.jpg",
+                STANDARD.decode(bytes)?.as_slice(),
+                None,
+                false,
+            )?;
+        }
+        if let Some(mut assets) = task.assets {
+            let mut chapter = None;
+            let fields = [
+                escape(&task.title),
+                escape(&author),
+                escape(&intro),
+                escape(&task.kind),
+                escape(&task.words),
+            ];
+            assets.sort_by(|a, b| CHINESE.compare(&a[0], &b[0]));
+            for [path, data, section] in assets {
+                let bytes = STANDARD.decode(data)?;
+                if path.eq_ignore_ascii_case("Text/chapter.html")
+                    || path.eq_ignore_ascii_case("Text/chapter.xhtml")
+                {
+                    if chapter.is_some() {
+                        return Err("EPUB 章节模板重名".into());
+                    }
+                    chapter = Some(String::from_utf8(bytes)?);
+                } else if section.is_empty() {
+                    writer.add(&path, bytes.as_slice(), None, false)?;
+                } else {
+                    let html = epub::render(std::str::from_utf8(&bytes)?, &fields, true)
+                        .ok_or("EPUB 模板无效")?;
+                    writer.add(&path, html.as_bytes(), Some(&section), false)?;
+                }
+            }
+            model = chapter.filter(|text| text.contains("{content}")).ok_or(
+                "请在 Asset/Text/chapter.html 或 chapter.xhtml 中提供含 {content} 的章节模板",
+            )?;
+        }
+        Some(writer)
     } else {
         if matches!(task.charset.as_str(), "UTF-16" | "UNICODE") {
             file.write_all(&[0xfe, 0xff])?;
         }
-        write_text(
-            &mut file,
-            &task.charset,
-            &format!("{}  {}\n", task.title, task.author),
-        )?;
+        let header = match &task.text_layout {
+            Some([_, byline, description]) => format!(
+                "{}\n{}\n{}",
+                task.title,
+                byline.replacen("%s", &author, 1),
+                description.replacen("%s", &format!("\n{intro}"), 1)
+            ),
+            None => format!("{}\n作者：{author}\n简介：\n{intro}", task.title),
+        };
+        write_text(&mut file, &task.charset, &header)?;
         None
     };
     let filter = committed(id)?.get(&id).ok_or("书库已关闭")?.text_filter(
         &task.url,
         &task.title,
         &task.origin,
-        Some(!task.skip_replace),
+        true,
+        !task.skip_replace,
+        task.default_replace,
     )?;
-    for (index, key, title, volume) in task.entries {
-        let body = if volume && task.origin != "loc_book" {
-            String::new()
-        } else if task.origin == "loc_book" {
+    let local = task.origin == "loc_book";
+    let prepare = |(index, key, title, volume): &(i32, String, String, bool)| -> Result<Chapter> {
+        let mut media = None;
+        let mut cached_online = false;
+        let (body, links, anchors) = if *volume && !local {
+            Default::default()
+        } else if local {
             let load = committed(id)?.get(&id).ok_or("书库已关闭")?.chapter_file(
                 task.url.clone(),
-                index,
-                &key,
+                *index,
+                key,
                 false,
             )?;
-            load()?.0
+            load()?
         } else {
-            committed(id)?
+            let stores = committed(id)?;
+            let db = stores.get(&id).ok_or("书库已关闭")?;
+            let (page, edited) = db
+                .cached_chapter_with_edit(&task.url, *index, key)?
+                .ok_or("请先完成章节缓存")?;
+            cached_online = !edited;
+            if (task.epub || task.pictures) && !page.1.is_empty() {
+                media = db.export_media(&task.url, key, page.1.len())?;
+            }
+            page
+        };
+        let (body, images) = if (task.epub || task.pictures) && !anchors.is_empty() {
+            if links.len() != anchors.len() {
+                return Err("章节插图数量不匹配".into());
+            }
+            epub::illustrations(&body, &anchors, task.epub, |i, line| {
+                let src = &links[i];
+                let digest = format!("{:x}", Md5::digest(src.as_bytes()));
+                let hash = &digest[8..24];
+                let target = if task.epub {
+                    let suffix = String::from_utf16(&progress::url_suffix(
+                        &src.encode_utf16().collect::<Vec<_>>(),
+                    ))?;
+                    let ext = match suffix.to_ascii_lowercase().as_str() {
+                        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "avif" | "svg" => &suffix,
+                        _ => "jpg",
+                    };
+                    format!("Images/{hash}.{ext}")
+                } else {
+                    let book = export_component(&format!("{}_{}", task.title, task.author))?;
+                    let chapter = export_component(title)?;
+                    format!("{book}/images/{chapter}/{line}-{hash}.jpg")
+                };
+                Ok(target)
+            })?
+        } else {
+            (body, Vec::new())
+        };
+        let body = if cached_online {
+            cached_online_spaces(body)
+        } else {
+            body
+        };
+        let heading = title.replace(['\r', '\n'], "");
+        let display = filter.apply(heading.clone(), None, &mut [], None)?.0;
+        let offset = Store::title_offset(&body, &task.title, title, &display).or_else(|| {
+            (body.trim() == title || body.trim() == display).then(|| body.encode_utf16().count())
+        });
+        let body = if let Some(at) = offset
+            && !committed(id)?
                 .get(&id)
                 .ok_or("书库已关闭")?
-                .cached_text(&task.url, index, &key)?
-                .ok_or("请先完成章节缓存")?
-        };
-        let body = filter(body, Some(&title))?.0;
-        let title = filter(title, None)?.0;
-        let body = if body
-            .lines()
-            .next()
-            .is_some_and(|line| line.trim() == title.trim())
+                .keep_title(&task.url, key)?
         {
-            body.split_once('\n').map_or("", |(_, rest)| rest)
+            String::from_utf16(&body.encode_utf16().skip(at).collect::<Vec<_>>())?
         } else {
-            &body
+            body
         };
-        if let Some(writer) = writer.as_mut() {
-            let html = format!(
-                r#"<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{0}</title></head><body><h1>{0}</h1><p>{1}</p></body></html>"#,
-                escape(&title),
-                escape(body).replace('\n', "</p><p>")
+        let body = filter.apply(body, Some(title), &mut [], None)?.0;
+        // Android disables conversion for exported prose, but not for its heading.
+        let display = if let Some(dictionary) = &dictionary {
+            filter
+                .apply(heading, None, &mut [], Some((dictionary, &mut Vec::new())))?
+                .0
+        } else {
+            display
+        };
+        Ok(Chapter {
+            display,
+            body,
+            images,
+            links,
+            media,
+            volume: *volume,
+        })
+    };
+    let mut embedded = None;
+    let mut added = std::collections::HashSet::new();
+    export_ordered(&task.entries, task.parallel, prepare, |number, chapter| {
+        let Chapter {
+            display,
+            body,
+            mut images,
+            links,
+            media,
+            volume,
+        } = chapter;
+        if local && embedded.is_none() && !images.is_empty() {
+            embedded = Some(
+                Epub::open(BufReader::new(fs::File::open(&task.url)?)).ok_or("EPUB 文件无效")?,
             );
+        }
+        for (i, target) in images.iter_mut().enumerate() {
+            if added.contains(target) {
+                continue;
+            }
+            let bytes = if let Some(epub) = embedded.as_mut() {
+                epub.resource(&links[i])
+            } else if let Some(folder) = &media {
+                cached_illustration(&root, folder, i)?
+            } else {
+                None
+            };
+            let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
+                target.clear();
+                continue;
+            };
+            if let Some(writer) = writer.as_mut() {
+                writer.add(target, bytes.as_slice(), None, false)?;
+            } else {
+                let path = directory.path().join(&*target);
+                fs::create_dir_all(path.parent().ok_or("插图路径无效")?)?;
+                fs::File::create_new(path)?.write_all(&bytes)?;
+            }
+            added.insert(target.clone());
+        }
+        if let Some(writer) = writer.as_mut() {
+            let html = epub::chapter(&model, &display, &body, &images).ok_or("章节插图引用无效")?;
             writer.add(
-                &format!("chapter-{index}.xhtml"),
+                &format!("Text/chapter_{number}.html"),
                 html.as_bytes(),
-                Some(&title),
+                Some(&display),
                 volume,
             )?;
-        } else {
-            if !task.omit_title {
-                write_text(&mut file, &task.charset, &format!("\n{title}\n"))?;
+        } else if let Some([indent, _, _]) = &task.text_layout {
+            let mut text = String::from("\n\n");
+            let mut first = true;
+            let heading = (!task.omit_title).then_some(display.as_str());
+            for line in heading.into_iter().chain(body.split('\n')) {
+                let line = line.trim_matches(|c| c <= ' ' || c == '　');
+                if line.is_empty() {
+                    continue;
+                }
+                if !first {
+                    text.push('\n');
+                }
+                if !first || task.omit_title {
+                    text.push_str(indent);
+                }
+                text.push_str(line);
+                first = false;
             }
-            write_text(&mut file, &task.charset, body)?;
+            write_text(&mut file, &task.charset, &text)?;
+        } else {
+            write_text(&mut file, &task.charset, "\n\n")?;
+            if !task.omit_title {
+                write_text(&mut file, &task.charset, &format!("{display}\n"))?;
+            }
+            write_text(&mut file, &task.charset, &body)?;
             write_text(&mut file, &task.charset, "\n")?;
         }
-    }
+        Ok(())
+    })?;
     if let Some(writer) = writer {
         writer.finish([
             task.title,
-            task.author,
+            author,
             task.description,
             task.date,
             task.uuid,
@@ -306,19 +637,70 @@ pub(crate) fn library(input: &[u8]) -> String {
                 bool,
                 Vec<String>,
                 #[serde(default)] String,
-                #[serde(default)] Option<(String, String)>,
+                #[serde(default)] Option<(String, Option<String>)>,
+                #[serde(default)] Option<bool>,
+                #[serde(default)] Option<Vec<usize>>,
+                #[serde(default)] Option<bool>,
+                #[serde(default)] u8,
             );
-            let Filter(url, name, origin, title, text, chapter, heading) =
-                serde_json::from_str(args.get())?;
-            let filter = committed(id)?
-                .get(&id)
-                .ok_or("书库已关闭")?
-                .text_filter(&url, &name, &origin, None)?;
+            let Filter(
+                url,
+                name,
+                origin,
+                title,
+                text,
+                chapter,
+                heading,
+                default_replace,
+                mut anchors,
+                use_replace,
+                converter,
+            ) = serde_json::from_str(args.get())?;
+            let dictionary = match converter {
+                0 => None,
+                1 | 2 => match crate::api::chinese::dictionary(converter == 2) {
+                    Some(dict) => Some(dict),
+                    None => return Ok("[null,[]]".into()),
+                },
+                _ => return Err("不支持的简繁转换模式".into()),
+            };
+            let filter = committed(id)?.get(&id).ok_or("书库已关闭")?.text_filter(
+                &url,
+                &name,
+                &origin,
+                false,
+                use_replace.unwrap_or(true),
+                default_replace,
+            )?;
             if action == "filteredChapter" {
                 let [body]: [String; 1] = text.try_into().map_err(|_| "需要单章正文")?;
-                let result = filter(body, Some(&chapter))?;
+                let positions = anchors.as_deref_mut().unwrap_or_default();
                 if let Some((key, display)) = heading {
-                    let mut offset = Store::title_offset(&result.0, &name, &chapter, &display);
+                    let display = match display {
+                        Some(value) => value,
+                        None => {
+                            filter
+                                .apply(chapter.replace(['\r', '\n'], ""), None, &mut [], None)?
+                                .0
+                        }
+                    };
+                    let mut changes = Vec::new();
+                    let (text, effective, mut offset) = Store::filter_chapter(
+                        body,
+                        &name,
+                        &chapter,
+                        &display,
+                        positions,
+                        |body, title, anchors| {
+                            filter.apply(
+                                body,
+                                title,
+                                anchors,
+                                dictionary.as_deref().map(|dict| (dict, &mut changes)),
+                            )
+                        },
+                    )?;
+                    let prefix = offset.unwrap_or_default();
                     if offset.is_some()
                         && committed(id)?
                             .get(&id)
@@ -327,16 +709,52 @@ pub(crate) fn library(input: &[u8]) -> String {
                     {
                         offset = Some(0);
                     }
+                    if dictionary.is_some() {
+                        return Ok(format!(
+                            "[{},[]]",
+                            serde_json::to_string(&(
+                                text,
+                                effective,
+                                offset,
+                                anchors.unwrap_or_default(),
+                                prefix,
+                                changes
+                            ))?
+                        ));
+                    }
+                    if let Some(anchors) = anchors {
+                        return Ok(format!(
+                            "[{},[]]",
+                            serde_json::to_string(&(text, effective, offset, anchors))?
+                        ));
+                    }
                     return Ok(format!(
                         "[{},[]]",
-                        serde_json::to_string(&(result.0, result.1, offset))?
+                        serde_json::to_string(&(text, effective, offset))?
                     ));
                 }
+                let mut changes = Vec::new();
+                let result = filter.apply(
+                    body,
+                    Some(&chapter),
+                    positions,
+                    dictionary.as_deref().map(|dict| (dict, &mut changes)),
+                )?;
                 return Ok(format!("[{},[]]", serde_json::to_string(&result)?));
             }
             let values = text
                 .into_iter()
-                .map(|s| Ok(filter(s, (!title).then_some(chapter.as_str()))?.0))
+                .map(|s| {
+                    let mut changes = Vec::new();
+                    Ok(filter
+                        .apply(
+                            s,
+                            (!title).then_some(chapter.as_str()),
+                            &mut [],
+                            dictionary.as_deref().map(|dict| (dict, &mut changes)),
+                        )?
+                        .0)
+                })
                 .collect::<Result<Vec<_>>>()?;
             return Ok(format!("[{},[]]", serde_json::to_string(&values)?));
         }
@@ -359,6 +777,8 @@ pub(crate) fn library(input: &[u8]) -> String {
                 pages: Option<usize>,
                 #[serde(default)]
                 previous: Option<[String; 3]>,
+                #[serde(default)]
+                options: crate::api::database::ImportOptions,
             }
             let Import {
                 url,
@@ -366,6 +786,7 @@ pub(crate) fn library(input: &[u8]) -> String {
                 time,
                 pages,
                 previous,
+                options,
             } = serde_json::from_str(args.get())?;
             if (action == "attachLocal") != previous.is_some() {
                 return Err("缺少关联书籍信息或导入操作不匹配".into());
@@ -378,7 +799,8 @@ pub(crate) fn library(input: &[u8]) -> String {
                 .get(&id)
                 .ok_or("书库已关闭")?
                 .toc_patterns()?;
-            let commit = Store::prepare_import(url, filename, time, &patterns, pages, previous)?;
+            let commit =
+                Store::prepare_import(url, filename, time, &patterns, pages, previous, options)?;
             return commit(committed(id)?.get_mut(&id).ok_or("Closed database")?);
         }
         if matches!(action, "backup" | "backupAndroid") {
@@ -563,6 +985,60 @@ unsafe extern "C" fn funread_test_store(id: i64, input: *const std::ffi::c_char)
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn cached_export_clears_spacing_but_preserves_quotes_and_other_entities() {
+        let text = "😀&nbsp;&nbsp;甲&#160;&#xa0;乙\n&amp;nbsp;\n\u{a0}丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙\n&amp;amp;nbsp;&amp;amp;#0160;雪";
+        assert_eq!(
+            cached_online_spaces(text.to_owned()),
+            "😀 甲 乙\n \n 丙\n“&nbsp;” `&amp;nbsp;` &lt;b&gt; 甲&amp;乙\n 雪"
+        );
+    }
+
+    #[test]
+    fn parallel_export_preserves_order_and_stops_on_read_or_write_errors() -> Result<()> {
+        let rows = (0..30).collect::<Vec<_>>();
+        for parallel in [true, false] {
+            let mut result = Vec::new();
+            export_ordered(
+                &rows,
+                parallel,
+                |n| Ok(*n),
+                |i, value| {
+                    assert_eq!(result.len(), i);
+                    result.push(value);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(result, rows);
+            for read_error in [true, false] {
+                let mut seen = Vec::new();
+                let failure = export_ordered(
+                    &rows,
+                    parallel,
+                    |n| {
+                        if read_error && *n == 4 {
+                            return Err("read".into());
+                        }
+                        Ok(*n)
+                    },
+                    |_, value| {
+                        if !read_error && value == 4 {
+                            return Err("write".into());
+                        }
+                        seen.push(value);
+                        Ok(())
+                    },
+                );
+                assert_eq!(
+                    failure.unwrap_err().to_string(),
+                    if read_error { "read" } else { "write" }
+                );
+                assert_eq!(seen, [0, 1, 2, 3]);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn strict_gb2312() -> Result<()> {

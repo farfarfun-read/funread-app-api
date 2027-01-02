@@ -15,22 +15,77 @@ struct Request<'a> {
     url: bool,
     #[serde(default)]
     replies: HashMap<String, String>,
+    #[serde(default)]
+    queries: HashMap<String, String>,
+    #[serde(default)]
+    debug: bool,
     page: usize,
 }
 
 const HELPERS: &str = r#"
 if (globalThis.source && typeof source === 'object') {
     source.getVariable = () => source.variable ?? '';
+    source.getKey = () => source.bookSourceUrl ?? source.sourceUrl ?? '';
+    source.getTag = () => source.bookSourceName ?? source.sourceName ?? '';
 }
-if (globalThis.book && typeof book === 'object') {
+const savedValues = Object.assign(Object.create(null), globalThis.ruleValues);
+const ruleChanges = Object.create(null);
+const bookChanges = Object.create(null);
+let orderChanged;
+function bindVariables(owner, changes, useRules) {
     let values;
-    try { values = JSON.parse(book.variable); } catch (_) {}
-    book.getVariable = key => values && Object.hasOwn(values, key) && typeof values[key] === 'string'
-        ? values[key] : '';
+    try { values = JSON.parse(owner.variable); } catch (_) {}
+    owner.getVariable = key => {
+        if (Object.hasOwn(changes,key)) return changes[key] ?? '';
+        if (useRules && Object.hasOwn(savedValues,key)) return savedValues[key] ?? '';
+        return values && Object.hasOwn(values,key) && typeof values[key] === 'string' ? values[key] : '';
+    };
+    owner.putVariable = (key, value) => {
+        changes[String(key)] = value == null ? null : String(value);
+        return true;
+    };
+}
+if (globalThis.chapter && typeof chapter === 'object') bindVariables(chapter, ruleChanges, true);
+if (globalThis.rssArticle && typeof rssArticle === 'object') bindVariables(rssArticle, ruleChanges, true);
+if (globalThis.book && typeof book === 'object') {
+    bindVariables(book, chapter ? bookChanges : ruleChanges, !chapter);
+    book.getCustomVariable = () => book.getVariable('custom');
+    book.putCustomVariable = value => book.putVariable('custom',value);
+    let config = book.readConfig;
+    if (typeof config === 'string') {
+        try { config = JSON.parse(config); } catch (_) { config = null; }
+    }
+    book.getReverseToc = () => orderChanged ?? book.reverseToc ?? (config?.reverseToc === true);
+    book.setReverseToc = value => { orderChanged = Boolean(value); };
 }
 let ruleRoot;
-function ruleList(rule, root) {
-    if (root == null) root=ruleRoot ?? result;
+function localQuery(...args) {
+    const reply = cachedQuery(JSON.stringify(args));
+    if (reply == null) throw new Error('Waiting for local query');
+    return JSON.parse(reply);
+}
+function elements(rule, root = ruleRoot ?? src ?? result) {
+    const list = localQuery('elements', String(rule), root).map(row => {
+        if (row == null || !Object.hasOwn(row,'outer')) return row;
+        return Object.freeze({
+            text:()=>row.text, ownText:()=>row.own, tagName:()=>row.tag,
+            html:()=>row.html, outerHtml:()=>row.outer, toString:()=>row.outer, toJSON:()=>row.outer,
+            attr:key=>Object.hasOwn(row.attrs,key) ? row.attrs[key] : '',
+            hasAttr:key=>Object.hasOwn(row.attrs,key),
+            select:path=>elements(path,row.outer)
+        });
+    });
+    list.get=i=>list[i]; list.size=()=>list.length;
+    list.first=()=>list[0] ?? null; list.last=()=>list.at(-1) ?? null;
+    list.toArray=()=>Array.from(list);
+    return list;
+}
+function ruleList(rule, root, isUrl) {
+    if (root == null) root=ruleRoot ?? src ?? result;
+    if (typeof root?.outerHtml === 'function') root=root.outerHtml();
+    if (isUrl || (typeof root==='string' && !/^\s*[\[{]/.test(root))) {
+        return localQuery('strings', String(rule), root, isUrl ? baseUrl : null);
+    }
     if (typeof root === 'string') root=JSON.parse(root);
     let values=[root];
     const path=String(rule).replace(/^\$\.?/, '').replace(/\[(\d+|\*)\]/g, '.$1');
@@ -44,13 +99,44 @@ function ruleList(rule, root) {
     return values.flat().filter(item => item != null).map(item =>
         typeof item === 'object' ? JSON.stringify(item) : String(item));
 }
-const savedValues = Object.assign(Object.create(null), globalThis.ruleValues);
-const ruleChanges = Object.create(null);
+function digest(value, algorithm, key, base64) {
+    const text = scriptDigest(String(value), String(algorithm), key, base64);
+    if (text == null) throw new Error('Invalid digest algorithm, key or length');
+    return text;
+}
+function convertChinese(text, traditional) {
+    const value = scriptChinese(String(text), traditional);
+    if (value == null) throw new Error('Chinese dictionary unavailable or input too long');
+    return value;
+}
+function debugLine(value) {
+    if (typeof scriptLog === 'function') scriptLog(String(value).slice(0, 1024));
+}
 globalThis.java = Object.freeze({
+    getSource() { return source ?? null; },
+    log(value) { debugLine(value); return value; },
+    logType(value) {
+        debugLine(value == null ? 'null' :
+            ({string:'java.lang.String',boolean:'java.lang.Boolean',number:'java.lang.Double'})[typeof value]
+            ?? Object.prototype.toString.call(value));
+    },
+    toast:debugLine, longToast:debugLine,
+    s2t(text) { return convertChinese(text, true); },
+    t2s(text) { return convertChinese(text, false); },
+    md5Encode(value) { return digest(value, 'MD5', null, false); },
+    md5Encode16(value) { return java.md5Encode(value).slice(8,24); },
+    digestHex(value, algorithm) { return digest(value, algorithm, null, false); },
+    digestBase64Str(value, algorithm) { return digest(value, algorithm, null, true); },
+    HMacHex(value, algorithm, key) { return digest(value, algorithm, String(key), false); },
+    HMacBase64(value, algorithm, key) { return digest(value, algorithm, String(key), true); },
+    randomUUID() { return scriptUuid(); },
     get(key) {
         if (key === 'bookName' && book) return book.name ?? '';
         if (key === 'title' && chapter) return chapter.title ?? '';
-        return ruleChanges[key] ?? savedValues[key] ?? '';
+        if (chapter || book || rssArticle) {
+            return chapter?.getVariable(key) || book?.getVariable(key) || rssArticle?.getVariable(key) || '';
+        }
+        return Object.hasOwn(ruleChanges,key) ? ruleChanges[key] ?? '' : savedValues[key] ?? '';
     },
     put(key, value) {
         return ruleChanges[String(key)] = String(value);
@@ -117,11 +203,86 @@ globalThis.java = Object.freeze({
     },
     hexDecodeToByteArray(value) { return scriptBytes(String(value), '', -2); },
     hexDecodeToString(value) { return java.bytesToStr(java.hexDecodeToByteArray(value)); },
-    setContent(content) { ruleRoot=content; },
-    getStringList(rule, root) { return ruleList(rule, root); },
-    getString(rule, root) { return ruleList(rule, root).join('\n'); }
+    setContent(content, base) {
+        ruleRoot=content;
+        if (base != null) globalThis.baseUrl=String(base);
+        return java;
+    },
+    getElements(rule) { return elements(rule); },
+    getElement(rule) { return elements(rule).first(); },
+    getStringList(rule, root, isUrl=false) { return ruleList(rule, root, isUrl); },
+    getString(rule, root, isUrl=false) { return ruleList(rule, root, isUrl).join('\n'); },
+    toURL(url, base=null) {
+        const parsed=localQuery('url', String(url), base);
+        if (parsed.searchParams != null) {
+            const params=parsed.searchParams;
+            Object.defineProperty(params,'get',{value:key=>Object.hasOwn(params,key) ? params[key] : null});
+        }
+        return parsed;
+    }
 });
 "#;
+
+fn script_digest(
+    value: String,
+    algorithm: String,
+    key: Option<String>,
+    base64: bool,
+) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use pbkdf2::hmac::{Hmac, Mac};
+    use sha2::Digest;
+    if value.len() > 4 << 20
+        || algorithm.len() > 32
+        || key.as_ref().is_some_and(|k| k.len() > 65536)
+    {
+        return None;
+    }
+    let algorithm = algorithm.to_ascii_uppercase().replace('-', "");
+    let name = if key.is_some() {
+        algorithm.strip_prefix("HMAC")?
+    } else {
+        &algorithm
+    };
+    macro_rules! digest {
+        ($hash:ty) => {
+            if let Some(key) = key {
+                let mut mac = Hmac::<$hash>::new_from_slice(key.as_bytes()).ok()?;
+                mac.update(value.as_bytes());
+                mac.finalize().into_bytes().to_vec()
+            } else {
+                <$hash>::digest(value.as_bytes()).to_vec()
+            }
+        };
+    }
+    let bytes = match name {
+        "MD5" => digest!(md5::Md5),
+        "SHA" | "SHA1" => digest!(sha1::Sha1),
+        "SHA224" => digest!(sha2::Sha224),
+        "SHA256" => digest!(sha2::Sha256),
+        "SHA384" => digest!(sha2::Sha384),
+        "SHA512" => digest!(sha2::Sha512),
+        _ => return None,
+    };
+    if base64 {
+        Some(STANDARD.encode(bytes))
+    } else {
+        String::from_utf8(encoding::encode(&bytes, Encoding::Hex)).ok()
+    }
+}
+
+fn script_uuid() -> Option<String> {
+    use aes_gcm::aead::{OsRng, rand_core::RngCore};
+    let mut bytes = [0_u8; 16];
+    OsRng.try_fill_bytes(&mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = String::from_utf8(encoding::encode(&bytes, Encoding::Hex)).ok()?;
+    for pos in [20, 16, 12, 8] {
+        id.insert(pos, '-');
+    }
+    Some(id)
+}
 
 fn script_bytes(value: String, charset: String, mode: i32) -> Option<Vec<i32>> {
     if value.len() > 4 << 20 {
@@ -250,6 +411,8 @@ fn install(ctx: &Ctx<'_>, request: &Request<'_>) -> rquickjs::Result<()> {
     )?;
     globals.set("scriptBytes", Function::new(ctx.clone(), script_bytes)?)?;
     globals.set("scriptText", Function::new(ctx.clone(), script_text)?)?;
+    globals.set("scriptDigest", Function::new(ctx.clone(), script_digest)?)?;
+    globals.set("scriptUuid", Function::new(ctx.clone(), script_uuid)?)?;
     ctx.eval::<(), _>(HELPERS)?;
     if !request.library.trim().is_empty() {
         ctx.eval::<(), _>(request.library.as_str())?;
@@ -316,7 +479,9 @@ fn resolve(ctx: &Ctx<'_>, request: &Request<'_>) -> Option<String> {
     serde_json::to_string(&String::from_utf16(&value).ok()?).ok()
 }
 
-fn run(input: &[u8], pending: Arc<Mutex<Option<String>>>) -> Option<String> {
+type Pending = Arc<Mutex<Option<(&'static str, String)>>>;
+
+fn run(input: &[u8], pending: Pending, logs: &Arc<Mutex<Vec<String>>>) -> Option<String> {
     if input.len() > 24 << 20 {
         return None;
     }
@@ -335,18 +500,63 @@ fn run(input: &[u8], pending: Arc<Mutex<Option<String>>>) -> Option<String> {
     let context = Context::full(&runtime).ok()?;
     context
         .with(|ctx| {
-            let replies = std::mem::take(&mut request.replies);
-            let cached = Function::new(ctx.clone(), move |address: String| -> Option<String> {
-                if let Some(value) = replies.get(&address) {
-                    return Some(value.clone());
+            if request.debug {
+                let logs = logs.clone();
+                let log = Function::new(ctx.clone(), move |line: String| {
+                    if let Ok(mut lines) = logs.lock()
+                        && lines.len() < 64
+                    {
+                        lines.push(line.chars().take(512).collect());
+                    }
+                })
+                .ok()?;
+                ctx.globals().set("scriptLog", log).ok()?;
+            }
+            let waiting = pending.clone();
+            let chinese = Function::new(ctx.clone(), move |text: String, traditional: bool| {
+                if text.len() > 1 << 20 {
+                    return None;
                 }
-                if !address.is_empty() && address.len() <= 4096 {
-                    pending.lock().ok()?.get_or_insert(address);
-                }
-                None
+                let Some(dict) = super::chinese::dictionary(traditional) else {
+                    let name = if traditional { "s2t" } else { "t2s" };
+                    waiting
+                        .lock()
+                        .ok()?
+                        .get_or_insert(("dictionary", name.into()));
+                    return None;
+                };
+                let units = dict.convert(&text.encode_utf16().collect::<Vec<_>>(), &mut Vec::new());
+                String::from_utf16(&units).ok()
             })
             .ok()?;
-            ctx.globals().set("cachedGet", cached).ok()?;
+            ctx.globals().set("scriptChinese", chinese).ok()?;
+            for (name, kind, limit, replies) in [
+                (
+                    "cachedGet",
+                    "ajax",
+                    4096,
+                    std::mem::take(&mut request.replies),
+                ),
+                (
+                    "cachedQuery",
+                    "query",
+                    4 << 20,
+                    std::mem::take(&mut request.queries),
+                ),
+            ] {
+                let pending = pending.clone();
+                let cached = Function::new(ctx.clone(), move |key: String| -> Option<String> {
+                    if let Some(value) = replies.get(&key) {
+                        return Some(value.clone());
+                    }
+                    if !key.is_empty() && key.len() <= limit {
+                        pending.lock().ok()?.get_or_insert((kind, key));
+                    }
+                    None
+                })
+                .ok()?;
+                ctx.globals().set(name, cached).ok()?;
+            }
             install(&ctx, &request).ok()?;
             if request.url {
                 return resolve(&ctx, &request);
@@ -356,32 +566,53 @@ fn run(input: &[u8], pending: Arc<Mutex<Option<String>>>) -> Option<String> {
                 None => "null".to_owned(),
                 Some(json) => json.to_string().ok()?,
             };
-            let changes: Value = ctx.eval("ruleChanges").ok()?;
-            let json = ctx.json_stringify(changes).ok()??.to_string().ok()?;
-            if json == "{}" {
-                return Some(output);
+            let changes = |name: &str| {
+                let values: Value = ctx.eval(name).ok()?;
+                let json = ctx.json_stringify(values).ok()??.to_string().ok()?;
+                if json.len() > 65536 {
+                    return None;
+                }
+                let entries: HashMap<String, Option<String>> = serde_json::from_str(&json).ok()?;
+                (entries.len() <= 128).then_some(json)
+            };
+            let rule = changes("ruleChanges")?;
+            let book = changes("bookChanges")?;
+            if let Some(reversed) = ctx.eval::<Option<bool>, _>("orderChanged").ok()? {
+                return Some(format!(r#""variables",{output},{rule},{book},{reversed}"#));
             }
-            if json.len() > 65536 {
-                return None;
+            if book != "{}" {
+                Some(format!(r#""variables",{output},{rule},{book}"#))
+            } else if rule != "{}" {
+                Some(format!(r#""variables",{output},{rule}"#))
+            } else {
+                Some(output)
             }
-            let values: HashMap<String, String> = serde_json::from_str(&json).ok()?;
-            (values.len() <= 128).then(|| format!(r#""variables",{output},{json}"#))
         })
         .filter(|s| s.len() <= 8 << 20)
 }
 
 pub(super) fn execute(input: &[u8]) -> String {
     let pending = Arc::new(Mutex::new(None));
-    let result = run(input, pending.clone());
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let result = run(input, pending.clone(), &logs);
     if let Ok(request) = pending.lock()
-        && let Some(url) = request.as_deref()
+        && let Some(query) = request.as_ref()
     {
-        return serde_json::json!(["ajax", url]).to_string();
+        return serde_json::to_string(query).unwrap();
     }
-    match result {
+    let output = match result {
         Some(data) => format!("[{data}]"),
         None => "[]".into(),
+    };
+    if let Ok(lines) = logs.lock()
+        && !lines.is_empty()
+    {
+        return format!(
+            r#"["log",{},{output}]"#,
+            serde_json::to_string(&*lines).unwrap()
+        );
     }
+    output
 }
 
 pub(super) fn parts(bytes: &[u8]) -> Option<String> {
@@ -400,6 +631,30 @@ fn book_and_source_variables_are_independent() {
     assert_eq!(
         execute(&serde_json::to_vec(&input).unwrap()),
         r#"[["源","本书","",""]]"#
+    );
+}
+
+#[test]
+fn chapter_changes_do_not_override_book_variables_or_erase_fallbacks() {
+    let input = serde_json::json!({
+        "variables":{
+            "book":{"name":"书","variable":r#"{"x":"书籍","custom":"自定义"}"#},
+            "chapter":{"title":"题","variable":r#"{"x":"初始","z":"分章"}"#},
+            "ruleValues":{"x":"章节","custom":""}
+        },
+        "script":r#"const first = [chapter.getVariable('x'),java.get('x'),java.get('custom'),java.get('z')];
+            chapter.putVariable('x',null);
+            book.putVariable('y','书内');
+            java.put('y','章内');
+            [first, java.get('x'), chapter.getVariable('x'), book.getVariable('y'), java.get('y'),
+              java.get('bookName'), java.get('title'), java.get('constructor')]"#,
+        "library":"","url":false,"page":1
+    });
+    let result = execute(&serde_json::to_vec(&input).unwrap());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+        serde_json::json!(["variables", [["章节","章节","自定义","分章"],"书籍","","书内","章内","书","题",""],
+            {"x": null,"y":"章内"}, {"y":"书内"}])
     );
 }
 
@@ -493,5 +748,21 @@ fn source_vm_is_isolated_and_only_receives_explicit_values() {
         let urls: Vec<String> = serde_json::from_str(&output).unwrap();
         assert_eq!(urls, [expected]);
     }
+    assert_eq!(
+        evaluate(
+            "[java.getSource().getTag(),java.md5Encode('雪'),java.md5Encode16('雪'),java.digestBase64Str('雪','SHA-1'),java.HMacBase64('雪','HmacSHA256','key')]",
+            false
+        ),
+        r#"[["源","c4fccd8dd11f976ecc6c1e574569794a","d11f976ecc6c1e57","fXQqf582AAR94bQv0CgEylkxRVI=","ubwPYCvSOObLU311LyJMdQiiA8tUry8u3hm5gLxmgQM="]]"#
+    );
+    assert_eq!(evaluate("java.digestHex('x','invalid')", false), "[]");
+    assert_eq!(evaluate("java.HMacHex('x','SHA256','key')", false), "[]");
+    assert_eq!(
+        evaluate(
+            "const id=java.randomUUID(); /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) && id!==java.randomUUID()",
+            false
+        ),
+        "[true]"
+    );
     assert_eq!(evaluate("throw new Error('bad source')", false), "[]");
 }

@@ -1,3 +1,15 @@
+pub(super) fn bounded_regex(
+    pattern: &str,
+) -> Result<fancy_regex::Regex, Box<dyn std::error::Error>> {
+    if pattern.is_empty() || pattern.len() > 8192 {
+        return Err("规则为空或过长".into());
+    }
+    Ok(fancy_regex::RegexBuilder::new(pattern)
+        .backtrack_limit(100_000)
+        .delegate_size_limit(2 << 20)
+        .build()?)
+}
+
 pub fn inline_variable(length: i32) -> bool {
     (0..10_000).contains(&length)
 }

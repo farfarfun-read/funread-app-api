@@ -13,6 +13,7 @@ mod favorites;
 mod feeds;
 pub mod imports;
 mod keyboard;
+mod legacy_source;
 pub mod maintenance;
 pub mod manga;
 pub mod network;
@@ -49,6 +50,35 @@ pub(crate) fn json(operation: u32, bytes: &[u8]) -> Option<String> {
         4 => favorites::edit(bytes),
         5 => bookmarks::book_markdown(bytes),
         6 => update::assets(bytes),
+        51 => serde_json::to_string(
+            &imports::replacement_rows(serde_json::from_slice(bytes).ok()?).ok()?,
+        ),
+        50 => serde_json::to_string(
+            &legacy_source::normalize(serde_json::from_slice(bytes).ok()?).ok()?,
+        ),
+        49 => {
+            let groups: Vec<String> = serde_json::from_slice(bytes).ok()?;
+            let groups: Vec<_> = groups.into_iter().map(String::into_bytes).collect();
+            serde_json::to_string(&backup::plan(&groups))
+        }
+        48 => serde_json::to_string(&imports::shared_json_archive(bytes)?),
+        47 => {
+            let (current, previous, ranges, limit): (i32, i32, Vec<[i32; 2]>, i32) =
+                serde_json::from_slice(bytes).ok()?;
+            serde_json::to_string(&manga::preload(current, previous, &ranges, limit))
+        }
+        46 => serde_json::to_string(&maintenance::diagnostic_archive(bytes)?),
+        45 => {
+            let [remote, local]: [String; 2] = serde_json::from_slice(bytes).ok()?;
+            serde_json::to_string(
+                &(update::version(
+                    &remote.encode_utf16().collect::<Vec<_>>(),
+                    &local.encode_utf16().collect::<Vec<_>>(),
+                    true,
+                    |_| -1,
+                ) == 1),
+            )
+        }
         7 => manga::tones(bytes),
         19 => manga::footer(bytes),
         20 => return manga::matrix(bytes),

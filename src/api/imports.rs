@@ -1,6 +1,66 @@
 use funread_app_core::codec::trim_utf16;
 use funread_app_core::content::{regex_line_end, regex_space};
+use serde_json::{Value, json};
 use std::collections::HashSet;
+
+// DirectLinkUpload sends a single JSON document. Keep both directions in
+// memory so a server-supplied entry name is never used as a local path.
+pub(super) fn shared_json_archive(bytes: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Cursor, Read, Write};
+
+    const LIMIT: usize = 8 << 20;
+    fn name_ok(name: &str) -> bool {
+        (6..=255).contains(&name.len())
+            && name.to_ascii_lowercase().ends_with(".json")
+            && !name.contains(['/', '\\', ':'])
+            && !name.chars().any(char::is_control)
+    }
+    if bytes.len() > 12 << 20 {
+        return None;
+    }
+    let (name, encoded): (Option<String>, &str) = serde_json::from_slice(bytes).ok()?;
+    let data = STANDARD.decode(encoded).ok()?;
+    if data.is_empty() || data.len() > LIMIT {
+        return None;
+    }
+    let json = if name.is_some() {
+        data
+    } else {
+        let mut zip = zip::ZipArchive::new(Cursor::new(data)).ok()?;
+        if zip.len() != 1 {
+            return None;
+        }
+        let file = zip.by_index(0).ok()?;
+        let size = file.size();
+        if !file.is_file() || !name_ok(&file.name().ok()?) || size == 0 || size > LIMIT as u64 {
+            return None;
+        }
+        let mut json = Vec::new();
+        file.take(size + 1).read_to_end(&mut json).ok()?;
+        if json.len() as u64 != size {
+            return None;
+        }
+        json
+    };
+    if !matches!(json.trim_ascii_start().first()?, b'[' | b'{') {
+        return None;
+    }
+    serde_json::from_slice::<serde::de::IgnoredAny>(&json).ok()?;
+    let Some(name) = name else {
+        return Some(STANDARD.encode(json));
+    };
+    if !name_ok(&name) {
+        return None;
+    }
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file(name, options).ok()?;
+    zip.write_all(&json).ok()?;
+    let result = zip.finish().ok()?.into_inner();
+    (result.len() <= LIMIT).then(|| STANDARD.encode(result))
+}
 
 pub fn route(path: &[u8], host: &[u8]) -> &'static str {
     match (path, host) {
@@ -29,8 +89,10 @@ pub fn import_kind(keys: impl Iterator<Item = Option<Vec<u8>>>) -> Option<&'stat
         "url",
     ];
     let mut found = [false; 8];
+    let mut legacy_replacement = false;
     for key in keys {
         let key = key?;
+        legacy_replacement |= key == b"regex";
         if let Some(index) = fields.iter().position(|s| s.as_bytes() == key) {
             found[index] = true;
         }
@@ -43,8 +105,91 @@ pub fn import_kind(keys: impl Iterator<Item = Option<Vec<u8>>>) -> Option<&'stat
         [_, _, _, _, true, ..] => "dictRule",
         [.., true, true, _] => "txtRule",
         [.., true, _, true] => "httpTts",
+        _ if legacy_replacement => "replaceRule",
         _ => "",
     })
+}
+
+// ReplaceAnalyzer only falls back to the legacy fields for an empty pattern.
+// A legacy row without enable/isRegex is disabled and matches literal text.
+fn replacement_row(row: Value) -> Result<Value, &'static str> {
+    if row["pattern"].as_str().is_some_and(|v| !v.is_empty()) {
+        return Ok(row);
+    }
+    let pattern = row["regex"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("缺少替换规则")?;
+    let text = |key: &str| match &row[key] {
+        Value::Null => Ok(None),
+        Value::String(value) => Ok(Some(value.clone())),
+        value @ (Value::Bool(_) | Value::Number(_)) => Ok(Some(value.to_string())),
+        _ => Err("旧替换规则格式无效"),
+    };
+    let flag = |key: &str| -> Result<bool, &'static str> {
+        Ok(text(key)?.is_some_and(|s| s.eq_ignore_ascii_case("true")))
+    };
+    let order = text("serialNumber")?
+        .map(|s| s.parse::<i32>())
+        .transpose()
+        .map_err(|_| "规则排序无效")?;
+    let mut rule = json!({
+        "pattern": pattern,
+        "name": text("replaceSummary")?.unwrap_or_default(),
+        "replacement": text("replacement")?.unwrap_or_default(),
+        "isRegex": flag("isRegex")?,
+        "isEnabled": flag("enable")?,
+        "order": order.unwrap_or(0),
+        "scopeTitle": false, "scopeContent": true, "timeoutMillisecond": 3000,
+    });
+    if let Some(scope) = text("useTo")? {
+        rule["scope"] = scope.into();
+    }
+    if let Some(id) = text("id")? {
+        rule["id"] = id.parse::<i64>().map_err(|_| "规则编号无效")?.into();
+    }
+    Ok(rule)
+}
+
+pub(super) fn reviewed_replacement(row: Value, base: &Value) -> Result<Value, &'static str> {
+    let mut row = replacement_row(row)?;
+    let fields = row.as_object_mut().ok_or("无效的替换规则")?;
+    fields.entry("name").or_insert_with(|| "".into());
+    fields.entry("replacement").or_insert_with(|| "".into());
+    fields.entry("isRegex").or_insert(true.into());
+    fields.entry("scopeContent").or_insert(true.into());
+    fields.entry("scopeTitle").or_insert(false.into());
+    fields.entry("timeoutMillisecond").or_insert(3000.into());
+    fields
+        .entry("order")
+        .or_insert_with(|| base["order"].as_i64().unwrap_or(i64::from(i32::MIN)).into());
+    fields
+        .entry("isEnabled")
+        .or_insert_with(|| base["isEnabled"].as_bool().unwrap_or(true).into());
+    Ok(row)
+}
+
+pub(super) fn replacement_rows(data: Value) -> Result<Vec<Value>, &'static str> {
+    let Value::Array(rows) = data else {
+        return Ok(vec![replacement_row(data)?]);
+    };
+    if rows.len() > 5000 {
+        return Err("单次导入限 5000 条规则");
+    }
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = replacement_row(row)?;
+        let pattern = row["pattern"].as_str().ok_or("无效的替换规则")?;
+        if row["isRegex"] != false
+            && row["isRegex"] != 0
+            && (pattern.ends_with('|') && !pattern.ends_with("\\|")
+                || super::rules::bounded_regex(pattern).is_err())
+        {
+            continue;
+        }
+        result.push(row);
+    }
+    Ok(result)
 }
 
 pub fn append_group(old: &[u16], group: &[u16]) -> Vec<u16> {
@@ -167,6 +312,73 @@ pub fn history_action(value: &[u16], known: bool, remove: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_replacements_use_the_android_defaults_and_filter_invalid_arrays() {
+        let kind = |keys: &[&str]| import_kind(keys.iter().map(|k| Some(k.as_bytes().to_vec())));
+        assert_eq!(kind(&["regex", "replaceSummary"]), Some("replaceRule"));
+        assert_eq!(kind(&["regex", "bookSourceUrl"]), Some("bookSource"));
+        assert_eq!(kind(&["name", "rule", "regex"]), Some("txtRule"));
+        let modern = json!({"pattern":"新","regex":"旧","isEnabled":false,"enable":true});
+        let old = json!({"pattern":"","regex":"旧","id":"-12","replaceSummary":"排版","replacement":"新",
+            "useTo":"书名","serialNumber":"-7","isRegex":true,"enable":"true","name":"不用","isEnabled":false});
+        let rows = replacement_rows(
+            json!([modern,old,{"regex":"["},{"regex":"(","isRegex":true},
+            {"pattern":"错|"},{"pattern":"尾\\|"}]),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], modern);
+        assert_eq!(
+            rows[1],
+            json!({"id":-12,"order":-7,"pattern":"旧","name":"排版","replacement":"新",
+            "scope":"书名","isRegex":true,"isEnabled":true,"scopeTitle":false,"scopeContent":true,"timeoutMillisecond":3000})
+        );
+        assert_eq!(rows[2]["isEnabled"], false);
+        assert_eq!(rows[2]["isRegex"], false);
+        assert!(rows[2].get("id").is_none());
+        assert_eq!(rows[3]["pattern"], "尾\\|");
+        assert!(replacement_rows(json!({"regex":"(","isRegex":true})).is_ok());
+        for bad in [
+            json!({"regex":""}),
+            json!({"regex":"x","id":"unrelated"}),
+            json!({"regex":"x","enable":{}}),
+        ] {
+            assert!(replacement_rows(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_json_requires_one_bounded_document_without_paths() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::{Cursor, Write};
+
+        let convert = |name: Option<&str>, data: &[u8]| {
+            let input = serde_json::to_vec(&(name, STANDARD.encode(data))).unwrap();
+            shared_json_archive(&input).map(|s| STANDARD.decode(s).unwrap())
+        };
+        let json = r#"[{"name":"小雪"}]"#.as_bytes();
+        let zipped = convert(Some("books.json"), json).unwrap();
+        assert_eq!(convert(None, &zipped).unwrap(), json);
+        assert!(convert(Some("books.json"), b"invalid").is_none());
+        for name in ["../x.json", "C:\\x.json", "x.txt", "x\n.json"] {
+            assert!(convert(Some(name), json).is_none());
+        }
+        let pack = |names: &[&str], body: &[u8]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for &name in names {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(body).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        assert!(convert(None, &pack(&["../x.json"], json)).is_none());
+        assert!(convert(None, &pack(&["x.json", "y.json"], json)).is_none());
+        let mut big = vec![b' '; (8 << 20) + 1];
+        big[..2].copy_from_slice(b"{}");
+        assert!(convert(None, &pack(&["x.json"], &big)).is_none());
+    }
 
     #[test]
     fn editor_routes_match_the_supported_input_formats() {

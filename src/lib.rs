@@ -23,9 +23,7 @@ pub unsafe extern "C" fn funread_json(operation: u32, input: *const c_char) -> *
     }
     let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
     let result = match operation {
-        34 => serde_json::from_slice::<String>(bytes)
-            .ok()
-            .and_then(|s| barcode::encode(&s)),
+        34 => barcode::encode(bytes),
         14 => database::view(bytes).ok(),
         32 => Some(lan_bridge::control(bytes)),
         22 => Some(database::library(bytes)),

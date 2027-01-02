@@ -2,6 +2,49 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path};
 
+pub(super) fn diagnostic_archive(bytes: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Cursor, Write};
+
+    if bytes.len() > 512 << 10 {
+        return None;
+    }
+    let [events, crashes]: [String; 2] = serde_json::from_slice(bytes).ok()?;
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, log) in [
+        ("logs/app.txt", events),
+        ("crash/reader-errors.txt", crashes),
+    ] {
+        zip.start_file(path, zip::write::SimpleFileOptions::default())
+            .ok()?;
+        zip.write_all(log.as_bytes()).ok()?;
+    }
+    Some(STANDARD.encode(zip.finish().ok()?.into_inner()))
+}
+
+#[test]
+fn log_archive_has_only_the_two_fixed_diagnostic_files() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{Cursor, Read};
+
+    let bytes = diagnostic_archive(r#"["书库","Flutter\nmain.dart:12"]"#.as_bytes()).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(STANDARD.decode(bytes).unwrap())).unwrap();
+    assert_eq!(zip.len(), 2);
+    for (name, expected) in [
+        ("logs/app.txt", "书库"),
+        ("crash/reader-errors.txt", "Flutter\nmain.dart:12"),
+    ] {
+        let mut contents = String::new();
+        zip.by_name(name)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, expected);
+    }
+    assert!(diagnostic_archive(br#"["a","b","path"]"#).is_none());
+    assert!(diagnostic_archive(&vec![0; (512 << 10) + 1]).is_none());
+}
+
 pub(super) fn directory(path: &Path, name: &str) -> io::Result<bool> {
     if !path.is_absolute()
         || !path.ends_with(name)

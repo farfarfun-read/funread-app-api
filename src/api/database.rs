@@ -17,6 +17,38 @@ const DATABASE_OPEN: [&str; 5] = [
 mod store;
 pub(crate) use store::{ShelfQuery, Store};
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ImportOptions {
+    pub credits: Option<[String; 2]>,
+    pub charset: Option<String>,
+    #[serde(rename = "pdfTitleHidden")]
+    pub pdf_title_hidden: bool,
+    pub groups: BTreeMap<i64, String>,
+    #[serde(rename = "remoteRevision")]
+    pub remote_revision: Option<i64>,
+    #[serde(rename = "archiveName")]
+    pub archive_name: Option<String>,
+    #[serde(rename = "webFile")]
+    pub web_file: Option<WebFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WebFile {
+    origin: String,
+    revision: i64,
+    #[serde(default)]
+    from_explore: bool,
+    saved_revision: Option<i64>,
+    source_variable: String,
+    name: String,
+    author: String,
+    intro: Option<String>,
+    cover_url: Option<String>,
+    custom_cover_url: Option<String>,
+}
+
 struct Catalog {
     version: i32,
     identity: String,
